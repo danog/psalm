@@ -57,6 +57,51 @@ final class ClassTemplateTest extends TestCase
     public static function providerValidCodeParse(): iterable
     {
         return [
+            'literalClassStringArgumentForTheClassStringOfATemplate' => [
+                'code' => '<?php
+                    /** @psalm-consistent-constructor */
+                    class Animal {}
+                    final class Cat extends Animal {}
+
+                    /**
+                     * @template T of Animal
+                     * @param class-string<T> $species
+                     * @return T
+                     */
+                    function adopt(string $species): Animal {
+                        return new $species();
+                    }
+
+                    $cat = adopt(Cat::class);',
+                'assertions' => [
+                    '$cat' => 'Cat',
+                ],
+            ],
+            'classStringOfAFinalBoundAsTheDefaultOfATemplateClassString' => [
+                'code' => '<?php
+                    final class FinalAnimal {}
+
+                    /** @template T of FinalAnimal */
+                    class Shelter {
+                        /** @var class-string<T> */
+                        protected string $species = FinalAnimal::class;
+                    }',
+            ],
+            'caseOfAnEnumBoundAsTheDefaultOfATemplateClassString' => [
+                'code' => '<?php
+                    enum Suit {
+                        case Hearts;
+                    }
+
+                    /** @template T of Suit */
+                    class Deck {
+                        /** @var class-string<T> */
+                        protected string $suit = Suit::class;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
             'nullCoalescingATemplatePropertyBoundedByANullableStringToAString' => [
                 'code' => '<?php
                     /**
@@ -663,6 +708,155 @@ final class ClassTemplateTest extends TestCase
                 'assertions' => [],
                 'ignored_issues' => [],
                 'php_version' => '8.0',
+            ],
+            'receiverOfTheClassWithTheClassOwnTemplateAsATypeArgumentKeepsItInAClosureParam' => [
+                'code' => '<?php
+                    /**
+                     * @template TKey of array-key
+                     * @template TValue
+                     */
+                    abstract class Coll {
+                        /** @return static<int, TKey> */
+                        abstract public function keys(): static;
+
+                        /** @return static<TKey, list<TValue>> */
+                        abstract public function lists(): static;
+
+                        /** @return static<int, Coll<TKey, TValue>> */
+                        abstract public function nested(): static;
+
+                        /**
+                         * @template TNew
+                         * @param callable(TValue, TKey): TNew $c
+                         * @return static<TKey, TNew>
+                         */
+                        abstract public function map(callable $c): static;
+
+                        /**
+                         * @template T
+                         * @template TArr of list<T>
+                         * @param T $t
+                         * @param callable(TArr, TValue): void $c
+                         */
+                        abstract public function withList(mixed $t, callable $c): void;
+
+                        /**
+                         * @template T1
+                         * @template T2 of T1
+                         * @param T1 $t
+                         * @param callable(T2, TValue): void $c
+                         */
+                        abstract public function chain(mixed $t, callable $c): void;
+
+                        public function test(): void {
+                            $this->keys()->map(function ($key) {
+                                /** @psalm-check-type-exact $key = array-key */
+                                return $key;
+                            });
+
+                            $this->lists()->map(function ($list) {
+                                /** @psalm-check-type-exact $list = list<TValue> */
+                                return $list;
+                            });
+
+                            $this->nested()->map(function ($coll) {
+                                /** @psalm-check-type-exact $coll = Coll<TKey, TValue> */
+                                return $coll;
+                            });
+
+                            $this->keys()->withList(1, function ($list, $key): void {
+                                /** @psalm-check-type-exact $list = list<1> */
+                                /** @psalm-check-type-exact $key = array-key */
+                            });
+
+                            $this->keys()->chain(1, function ($one, $key): void {
+                                /** @psalm-check-type-exact $key = array-key */
+                            });
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'methodTemplateBoundedByAClassTemplateTakesTheReceiverBindings' => [
+                'code' => '<?php
+                    /**
+                     * @template TKey of array-key
+                     * @template TValue
+                     */
+                    abstract class Coll {
+                        /** @return static<int, TKey> */
+                        abstract public function keys(): static;
+
+                        /**
+                         * @template TA of array<TKey, TValue>
+                         * @param callable(key-of<TA>, value-of<TA>): void $c
+                         */
+                        abstract public function kv(callable $c): void;
+
+                        /**
+                         * @template TNew of TValue
+                         * @param callable(TNew): void $c
+                         */
+                        abstract public function narrow(callable $c): void;
+
+                        public function test(): void {
+                            $this->keys()->narrow(function ($key): void {
+                                /** @psalm-check-type-exact $key = array-key */
+                            });
+                        }
+                    }
+
+                    /** @param Coll<string, Exception> $c */
+                    function test(Coll $c): void {
+                        $c->kv(function (string $key, Exception $value): void {});
+                        $c->kv(function ($key, $value): void {
+                            /** @psalm-check-type-exact $key = string */
+                            /** @psalm-check-type-exact $value = Exception */
+                        });
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'closureParamOfAnInheritedMethodWithAParamConditionalTakesTheReceiverBindings' => [
+                'code' => '<?php
+                    /**
+                     * @template TKey of array-key
+                     * @template-covariant TValue
+                     */
+                    interface Enumerable {
+                        /**
+                         * @template TGroupKey of array-key
+                         * @param (callable(TValue, TKey): TGroupKey)|string $groupBy
+                         * @return static<($groupBy is string ? array-key : TGroupKey), static<TKey, TValue>>
+                         */
+                        public function groupBy($groupBy);
+                    }
+
+                    /**
+                     * @template TKey of array-key
+                     * @template-covariant TValue
+                     * @implements Enumerable<TKey, TValue>
+                     */
+                    abstract class Coll implements Enumerable {
+                        /** {@inheritDoc} */
+                        #[Override]
+                        abstract public function groupBy($groupBy);
+                    }
+
+                    final class Model {}
+
+                    /** @param Coll<int, Model> $models */
+                    function test(Coll $models): void {
+                        $models->groupBy(function ($model): string {
+                            /** @psalm-check-type-exact $model = Model */
+                            return "";
+                        });
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.3',
             ],
             'newOfTheClassItselfInsideItsMethodAcceptsAnotherTemplate' => [
                 'code' => '<?php
@@ -6872,6 +7066,47 @@ final class ClassTemplateTest extends TestCase
     public static function providerInvalidCodeParse(): iterable
     {
         return [
+            'classStringOutsideTheBoundAsTheDefaultOfATemplateClassString' => [
+                'code' => '<?php
+                    class Animal {}
+                    class Stone {}
+
+                    /** @template T of Animal */
+                    class Shelter {
+                        /** @var class-string<T> */
+                        protected string $species = Stone::class;
+                    }',
+                'error_message' => 'InvalidPropertyAssignmentValue',
+            ],
+            'classStringOfTheBoundAsTheClassStringOfATemplate' => [
+                'code' => '<?php
+                    /** @psalm-consistent-constructor */
+                    class Animal {}
+
+                    /** @template T of Animal */
+                    class Shelter {
+                        /** @var class-string<T> */
+                        protected string $species = Animal::class;
+
+                        /** @return T */
+                        public function adopt(): Animal {
+                            return new ($this->species)();
+                        }
+                    }',
+                'error_message' => 'PropertyTypeCoercion - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:53 - $this->species'
+                    . ' expects \'class-string<T:Shelter as Animal>\', parent type \'Animal::class\' provided',
+            ],
+            'classStringOfTheBoundAsTheDefaultOfANullableTemplateClassString' => [
+                'code' => '<?php
+                    class Animal {}
+
+                    /** @template T of Animal */
+                    class Shelter {
+                        /** @var class-string<T>|null */
+                        protected ?string $species = Animal::class;
+                    }',
+                'error_message' => 'PropertyTypeCoercion',
+            ],
             'templateBoundByStaticReadOnThisIsTheTemplate' => [
                 'code' => '<?php
                     /**
