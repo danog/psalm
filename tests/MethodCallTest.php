@@ -189,6 +189,52 @@ final class MethodCallTest extends TestCase
         );
     }
 
+    public function testMethodCallsInALoopOnAClassWithAnUndefinedInterfaceReportMissingDependency(): void
+    {
+        $this->testConfig->throw_exception = false;
+        $file_path = self::$src_dir_path . 'somefile.php';
+        $this->addFile(
+            $file_path,
+            '<?php
+                abstract class A implements MissingInterface {}
+
+                final class B {
+                    public A $a;
+
+                    public function __construct(A $a) {
+                        $this->a = $a;
+                    }
+
+                    /** @param list<bool> $items */
+                    public function f(array $items): void {
+                        foreach ($items as $strict) {
+                            $this->a->foo();
+                            $method = $strict ? "bar" : "baz";
+                            $this->a->{$method}();
+                        }
+                    }
+                }',
+        );
+
+        $this->analyzeFile($file_path, new Context(), false);
+
+        self::assertSame(
+            [
+                'UndefinedClass:2',
+                'MissingDependency:5',
+                'MissingDependency:7',
+                'MissingDependency:14',
+                'UndefinedMethod:14',
+                'MissingDependency:16',
+                'UndefinedMethod:16',
+            ],
+            array_map(
+                static fn(IssueData $issue): string => $issue->type . ':' . $issue->line_from,
+                IssueBuffer::getIssuesDataForFile($file_path),
+            ),
+        );
+    }
+
     public function testMethodCallMemoize(): void
     {
         $this->project_analyzer->getConfig()->memoize_method_calls = true;
@@ -505,6 +551,140 @@ final class MethodCallTest extends TestCase
     public static function providerValidCodeParse(): iterable
     {
         return [
+            'argumentAssigningNullToTheReceiverLeavesItNull' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+                    }
+
+                    /** @param-out null $x */
+                    function clear(mixed &$x): int {
+                        $x = null;
+                        return 1;
+                    }
+
+                    function assigned(Box $h): void {
+                        $h->foo($h = null);
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    function nullsafe(?Box $h): void {
+                        $h?->foo($h = null);
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    function byReference(Box $h): void {
+                        $h->foo(clear($h));
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    final class Conn {
+                        public function close(mixed $_x = null): void {}
+                    }
+
+                    final class Holder {
+                        public ?Conn $conn = null;
+
+                        public function shut(): void {
+                            if ($this->conn) {
+                                $this->conn->close($this->conn = null);
+                            }
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'argumentDestructuringNullIntoTheReceiverLeavesItNull' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+                    }
+
+                    function plain(Box $h): void {
+                        $h->foo([$h] = [null]);
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    function listSyntax(Box $h): void {
+                        $h->foo(list($h) = [null]);
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    function keyed(Box $h): void {
+                        $h->foo(["k" => $h] = ["k" => null]);
+                        /** @psalm-check-type-exact $h = null */;
+                    }
+
+                    function nested(Box $h): void {
+                        $h->foo([[$h]] = [[null]]);
+                        /** @psalm-check-type-exact $h = null */;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'argumentClosureKeepsTheReceiverNarrowedUnlessItCapturesItByReference' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+                    }
+
+                    function arrow(?Box $h): void {
+                        $h->foo(fn() => $h = null);
+                        /** @psalm-check-type-exact $h = Box */;
+                    }
+
+                    function byValue(?Box $h): void {
+                        $h->foo(function () use ($h): void {
+                            $h = null;
+                        });
+                        /** @psalm-check-type-exact $h = Box */;
+                    }
+
+                    function byReference(?Box $h): void {
+                        $h->foo(function () use (&$h): void {
+                            $h = null;
+                        });
+                        /** @psalm-check-type-exact $h = Box|null */;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['PossiblyNullReference'],
+                'php_version' => '8.0',
+            ],
+            'argumentAssigningTheVariableHoldingTheReceiverDoesNotNarrowTheReceiver' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+                    }
+
+                    final class A {
+                        public ?Box $b = null;
+                    }
+
+                    function plain(A $a): void {
+                        $a->b->foo($a = new A());
+                        $b = $a->b;
+                        /** @psalm-check-type-exact $b = Box|null */;
+                    }
+
+                    function nullsafe(A $a): void {
+                        $a->b?->foo($a = new A());
+                        $b = $a->b;
+                        /** @psalm-check-type-exact $b = Box|null */;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['PossiblyNullReference'],
+                'php_version' => '8.0',
+            ],
             'psalmOverloadOfAConstructorOfAGenericClass' => [
                 'code' => '<?php
                     /** @template T */
@@ -4549,6 +4729,54 @@ final class MethodCallTest extends TestCase
     public static function providerInvalidCodeParse(): iterable
     {
         return [
+            'argumentAssigningANullableValueToTheReceiverLeavesItNullable' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+
+                        public function get(): int {
+                            return 1;
+                        }
+                    }
+
+                    function maybe(): ?Box {
+                        return rand(0, 1) ? new Box() : null;
+                    }
+
+                    function f(Box $h): void {
+                        $h->foo($h = maybe());
+                        $h->get();
+                    }',
+                'error_message' => 'PossiblyNullReference - src' . DIRECTORY_SEPARATOR . 'somefile.php:18:29',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'argumentDestructuringANullableValueIntoTheReceiverLeavesItNullable' => [
+                'code' => '<?php
+                    final class Box {
+                        public function foo(mixed $_x): self {
+                            return $this;
+                        }
+
+                        public function get(): int {
+                            return 1;
+                        }
+                    }
+
+                    function maybe(): ?Box {
+                        return rand(0, 1) ? new Box() : null;
+                    }
+
+                    function f(Box $h): void {
+                        $h->foo([$h] = [maybe()]);
+                        $h->get();
+                    }',
+                'error_message' => 'PossiblyNullReference - src' . DIRECTORY_SEPARATOR . 'somefile.php:18:29',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
             'staticOfThisNotReboundByCallOnTemplatedResult' => [
                 'code' => '<?php
                     /** @template T */
@@ -5367,6 +5595,16 @@ final class MethodCallTest extends TestCase
 
                     $b = new B();',
                 'error_message' => 'MissingDependency - src' . DIRECTORY_SEPARATOR . 'somefile.php:7',
+            ],
+            'undefinedMethodOnAbstractClassWithUndefinedInterfaceAndSuppressedMissingDependency' => [
+                'code' => '<?php
+                    abstract class A implements MissingInterface {}
+
+                    function f(A $a): void {
+                        $a->foo();
+                    }',
+                'error_message' => 'UndefinedMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:29',
+                'error_levels' => ['UndefinedClass', 'MissingDependency'],
             ],
             'variableMethodCallOnArray' => [
                 'code' => '<?php
