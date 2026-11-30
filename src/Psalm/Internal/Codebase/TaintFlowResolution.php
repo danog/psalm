@@ -1975,9 +1975,11 @@ final class TaintFlowResolution
 
     /**
      * The open assignments $open_assignments of a flow reaching a node with WIDENING_STATES states: only their
-     * innermost open assignment of each expression type, and none of those of the call entering their context
-     * known. A fetch only ignores an open assignment the flow knows, so forgetting some only lets the flow go
-     * on through more fetches.
+     * innermost open assignment of each expression type, and those of the call entering their context if nothing
+     * below it was forgotten. A fetch only ignores an open assignment the flow knows, so forgetting some only lets the
+     * flow go on through more fetches. Those of the call are kept as they make few states more: forgetting them where
+     * a walk starts, at a node that many states make converge (see enterConvergence()), would lose the keys of all the
+     * flows entering it.
      *
      * @psalm-external-mutation-free
      */
@@ -1993,10 +1995,6 @@ final class TaintFlowResolution
             $made[$family] ??= [];
             $closed[$family] ??= self::NO_CALL;
             self::capOpenAssignments($made, $closed, $family, 1);
-
-            if ($closed[$family] !== self::NO_CALL) {
-                $closed[$family] = self::FORGOTTEN;
-            }
         }
 
         // the slot is that of the innermost ones
@@ -2009,17 +2007,29 @@ final class TaintFlowResolution
 
     /**
      * The open assignments $open_assignments, widened already (see widenOpenAssignments()), of a flow reaching a node
-     * with FORGETTING_STATES states: none, those of the call entering their context stay unknown. A fetch only
-     * ignores an open assignment the flow knows, so forgetting them all only lets the flow go on through more
+     * with FORGETTING_STATES states: none, and those of the call entering their context only if it made none. A fetch
+     * only ignores an open assignment the flow knows, so forgetting them only lets the flow go on through more
      * fetches.
      *
      * @psalm-external-mutation-free
      */
     private function forgetOpenAssignments(int $open_assignments): int
     {
-        return $this->open_assignment_forgettings[$open_assignments] ??= $this->internOpenAssignments(
-            [],
-            $this->open_assignments[$open_assignments][1],
+        if (isset($this->open_assignment_forgettings[$open_assignments])) {
+            return $this->open_assignment_forgettings[$open_assignments];
+        }
+
+        [$made, $closed] = $this->open_assignments[$open_assignments];
+
+        foreach (self::FAMILIES as $family => $_) {
+            $made[$family] ??= [];
+            $closed[$family] ??= self::NO_CALL;
+            self::capOpenAssignments($made, $closed, $family, 0);
+        }
+
+        return $this->open_assignment_forgettings[$open_assignments] = $this->internOpenAssignments(
+            $made,
+            $closed,
             $this->open_assignment_slots[$open_assignments],
         );
     }
@@ -2995,16 +3005,17 @@ final class TaintFlowResolution
         $passed_keys[$fetched_key] = true;
 
         // Only the class of none passes fetches of two different keys (see classPassesFetch()), and it passes any:
-        // the filter knows it. Else the filters would be told apart by every set of keys fetched there: a call
-        // made in a filter is copied into a filter of its context for each key fetched in its walk (see
-        // passesFetch()), and its copy, which still observes the same open assignment, into a filter of that one
-        // for each other key (e.g. a function-like whose walk reaches a call of itself passing it its parameter).
-        if ($fact[0] === self::EXACT_KEY_CLASS) {
+        // the filter knows it. (Any class passes the replacements of the values under other keys, whose observed keys
+        // don't count.) Else the filters would be told apart by every set of keys fetched there: a call made in a
+        // filter is copied into a filter of its context for each key fetched in its walk (see passesFetch()), and its
+        // copy, which still observes the same open assignment, into a filter of that one for each other key (e.g. a
+        // function-like whose walk reaches a call of itself passing it its parameter).
+        if ($fact[0] === self::EXACT_KEY_CLASS && !self::isOverwrittenKey($fetched_key)) {
             // the calls of the class of that key, the only one passing it, or of keys with that start (a fetch of
             // the keys passes none)
             $facts[$position] = [':' . $fetched_key, []];
         } else {
-            $facts[$position] = count($passed_keys) > 1 ? ['', []] : [$fact[0], $passed_keys];
+            $facts[$position] = self::countFetchedKeys($passed_keys) > 1 ? ['', []] : [$fact[0], $passed_keys];
         }
 
         $filter = $this->addEntry(
@@ -3117,7 +3128,9 @@ final class TaintFlowResolution
         if (($index < 0 && ($closed[$family] === self::NO_CALL || $closed[$family] === self::FORGOTTEN))
             || $call_depth > self::MAX_CALL_OPEN_ASSIGNMENT_DEPTH
         ) {
-            return false;
+            // It doesn't know it anymore (see reach()), but the call it copies may, and leave it to its copies then: it
+            // enters the filters as a call that any fetch passes.
+            return true;
         }
 
         $position = self::getPosition($family, $call_depth);
@@ -3132,7 +3145,8 @@ final class TaintFlowResolution
             return $class !== null;
         }
 
-        return isset($passed_keys[$fetched_key]) || (self::isDeferredClass($class) && $passed_keys === []);
+        return isset($passed_keys[$fetched_key])
+            || (self::isDeferredClass($class) && self::countFetchedKeys($passed_keys) === 0);
     }
 
     /**
@@ -3483,6 +3497,34 @@ final class TaintFlowResolution
     }
 
     /**
+     * Whether $fetched_key is the observed key of the replacement of the value under a key (see getPathTypeEffects())
+     *
+     * @psalm-pure
+     */
+    private static function isOverwrittenKey(string $fetched_key): bool
+    {
+        return str_starts_with($fetched_key, '!');
+    }
+
+    /**
+     * How many of the keys $passed_keys a filter passes (see getFilter()) are fetched, not overwritten
+     *
+     * @param array<array-key, true> $passed_keys
+     * @psalm-pure
+     */
+    private static function countFetchedKeys(array $passed_keys): int
+    {
+        $count = 0;
+        foreach ($passed_keys as $passed_key => $_) {
+            if (!self::isOverwrittenKey((string) $passed_key)) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
      * Whether the calls with class $class (see getAssignmentClass()) are told apart per fetched key: by the calls
      * entering their context (DEFERRED_CLASS), or by their key (EXACT_KEY_CLASS)
      *
@@ -3498,7 +3540,7 @@ final class TaintFlowResolution
      */
     private static function classPassesFetch(string $class, string $fetched_key): bool
     {
-        if (str_starts_with($fetched_key, '!')) {
+        if (self::isOverwrittenKey($fetched_key)) {
             // the replacement of the value under a key (see getPathTypeEffects()): only what was assigned under
             // that key goes
             return $class !== ':' . substr($fetched_key, 1);

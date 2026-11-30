@@ -2616,6 +2616,39 @@ final class TaintTest extends TestCase
     }
 
     /**
+     * A class whose toArray() returns an array holding user input under many keys, "key0" to "key19": more than a node
+     * of the taint graph tells apart (see TaintFlowResolution::WIDENING_STATES). "safe" holds none.
+     *
+     * @psalm-pure
+     */
+    private static function getRowOfManyKeys(): string
+    {
+        $properties = '';
+        $assignments = '';
+        $items = '';
+
+        for ($i = 0; $i < 20; $i++) {
+            $properties .= "public string \$key{$i} = \"\"; ";
+            $assignments .= "\$row->key{$i} = (string) \$_GET[\"key{$i}\"]; ";
+            $items .= "\"key{$i}\" => \$this->key{$i}, ";
+        }
+
+        return "
+                    final class Row {
+                        {$properties}
+                        /** @return array<string, string> */
+                        public function toArray(): array {
+                            return [{$items}\"safe\" => \"\", \"_id\" => \"\", \"id\" => \"\"];
+                        }
+                    }
+
+                    function fill(Row \$row): void {
+                        {$assignments}
+                    }
+";
+    }
+
+    /**
      * @return array<string, array{code: string, php_version?: string}>
      * @psalm-pure
      */
@@ -4082,6 +4115,90 @@ final class TaintTest extends TestCase
                     $pack[$cat]["children"][$sub]["children"][] = ["cost" => (string)($_GET["cost"] ?? "")];
                     render($pack);
                 ',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysIsNotTheOthers' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        echo $row->toArray()["safe"];
+                    }',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysIsNotTheOthersAfterAnUnset' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        unset($values["_id"]);
+                        echo $values["safe"];
+                    }',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysIsNotTheOthersAfterAnUnsetOfSeveral' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        unset($values["_id"], $values["key3"], $values["key19"]);
+                        $copy = $values;
+                        echo $copy["safe"] . $copy["key19"];
+                    }',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysIsNotTheOthersThroughAProperty' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    class Holder {
+                        /** @var array<array-key, string> */
+                        public array $data = [];
+                    }
+
+                    function save(Row $row, Holder $holder): void {
+                        $holder->data = $row->toArray();
+                    }
+
+                    function show(Holder $holder): void {
+                        $data = $holder->data;
+                        unset($data["_id"]);
+                        echo $data["safe"];
+                    }',
+            ],
+            'aPropertyOfAModelOfManyTaintedPropertiesIsNotTheOthers' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    abstract class Model {
+                        /**
+                         * @return array<string, string>
+                         * @psalm-flow $this->{key} -> return[key]
+                         */
+                        abstract public function toArray(): array;
+
+                        /**
+                         * @param array<array-key, string> $values
+                         * @psalm-flow ($values) -> $this->{key}
+                         */
+                        abstract public function setAll(array $values): void;
+
+                        /** @psalm-flow $this->$name -> return */
+                        abstract public function get(string $name): string;
+                    }
+
+                    function save(Row $row, Model $model): void {
+                        $model->setAll($row->toArray());
+                    }
+
+                    function copyTo(Model $model, Model $other): void {
+                        $values = $model->toArray();
+                        unset($values["_id"]);
+                        $other->setAll($values);
+                    }
+
+                    function show(Model $model): void {
+                        echo $model->get("safe");
+                    }',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysIsNotTheOthersInALoopOfUnsets' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        while (rand(0, 1)) {
+                            unset($values["_id"]);
+                            unset($values["id"]);
+                        }
+                        echo $values["safe"];
+                    }',
             ],
             'specializedFetchOfOneKeyWhereManyKeyedArraysConverge' => [
                 // Enough differently keyed arrays reach $row for what is reachable from it to be walked once,
@@ -17786,6 +17903,337 @@ final class TaintTest extends TestCase
 
                     relay(["other" => (string) $_GET["other"]]);
                     relay(["name" => (string) $_GET["name"]]);',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfMany' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        echo $row->toArray()["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyAfterAnUnsetOfAnother' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        unset($values["_id"]);
+                        echo $values["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyAfterUnsetsAndAFetchOfAnother' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        echo $values["safe"];
+                        $copy = $values;
+                        unset($copy["_id"]);
+                        $again = $copy;
+                        unset($again["id"]);
+                        echo $again["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyAfterUnsetsInTwoCalls' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    /**
+                     * @param array<string, string> $values
+                     * @return array<string, string>
+                     */
+                    function withoutId(array $values): array {
+                        unset($values["_id"]);
+                        return $values;
+                    }
+
+                    /**
+                     * @param array<string, string> $values
+                     * @return array<string, string>
+                     */
+                    function withoutName(array $values): array {
+                        unset($values["key3"]);
+                        return $values;
+                    }
+
+                    function show(Row $row): void {
+                        $values = withoutName(withoutId($row->toArray()));
+                        echo $values["safe"];
+                        echo withoutId($values)["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aKeyNotKnownOfAnArrayOfManyTaintedKeys' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row, string $key): void {
+                        $values = $row->toArray();
+                        unset($values["_id"]);
+                        echo $values[$key];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysAndOneNotKnown' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row, string $key): void {
+                        $values = $row->toArray();
+                        $values[$key] = (string) $_GET["x"];
+                        unset($values["_id"]);
+                        echo $values["safe"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysPutUnderAnother' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        $values["safe"] = $values["key19"];
+                        unset($values["key19"]);
+                        echo $values["safe"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aKeyOfAnArrayOfManyTaintedKeysChangedInALoop' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $changed = [];
+                        foreach ($row->toArray() as $key => $value) {
+                            $changed[strtolower($key)] = $value;
+                        }
+                        unset($changed["_id"]);
+                        echo $changed["safe"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyThroughAReference' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        $reference = &$values;
+                        unset($reference["_id"]);
+                        echo $values["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyPassedByReference' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    /** @param array<string, string> $values */
+                    function removeId(array &$values): void {
+                        unset($values["_id"]);
+                    }
+
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        removeId($values);
+                        echo $values["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyThroughAProperty' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    class Holder {
+                        /** @var array<array-key, string> */
+                        public array $data = [];
+                    }
+
+                    function save(Row $row, Holder $holder): void {
+                        $holder->data = $row->toArray();
+                    }
+
+                    function show(Holder $holder): void {
+                        $data = $holder->data;
+                        unset($data["_id"]);
+                        echo $data["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyThroughThePropertyOfASubclass' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    class Holder {
+                        /** @var array<array-key, string> */
+                        public array $data = [];
+                    }
+
+                    final class SubHolder extends Holder {}
+
+                    function save(Row $row, Holder $holder): void {
+                        $holder->data = $row->toArray();
+                    }
+
+                    function relay(SubHolder $holder): void {
+                        show($holder);
+                    }
+
+                    function show(Holder $holder): void {
+                        $data = $holder->data;
+                        unset($data["_id"]);
+                        echo $data["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyMerged' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = array_merge($row->toArray(), ["_id" => "safe"]);
+                        unset($values["_id"]);
+                        echo $values["key19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyUnpacked' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    /** @param list<string> $list */
+                    function showAll(Row $row, array $list): void {
+                        $values = [...$list, ...array_values($row->toArray())];
+                        unset($values[0]);
+                        echo $values[19];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedPropertyOfAModelOfMany' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    abstract class Model {
+                        /**
+                         * @return array<string, string>
+                         * @psalm-flow $this->{key} -> return[key]
+                         */
+                        abstract public function toArray(): array;
+
+                        /**
+                         * @param array<array-key, string> $values
+                         * @psalm-flow ($values) -> $this->{key}
+                         */
+                        abstract public function setAll(array $values): void;
+
+                        /** @psalm-flow $this->$name -> return */
+                        abstract public function get(string $name): string;
+                    }
+
+                    function save(Row $row, Model $model): void {
+                        $model->setAll($row->toArray());
+                    }
+
+                    function copyTo(Model $model, Model $other): void {
+                        $values = $model->toArray();
+                        unset($values["_id"]);
+                        $other->setAll($values);
+                    }
+
+                    function show(Model $model): void {
+                        echo $model->get("key19");
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aPropertyNotKnownOfAModelOfManyTainted' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    abstract class Model {
+                        /**
+                         * @return array<string, string>
+                         * @psalm-flow $this->{key} -> return[key]
+                         */
+                        abstract public function toArray(): array;
+
+                        /**
+                         * @param array<array-key, string> $values
+                         * @psalm-flow ($values) -> $this->{key}
+                         */
+                        abstract public function setAll(array $values): void;
+
+                        /** @psalm-flow $this->$name -> return */
+                        abstract public function get(string $name): string;
+                    }
+
+                    function save(Row $row, Model $model): void {
+                        $model->setAll($row->toArray());
+                    }
+
+                    function copyTo(Model $model, Model $other): void {
+                        $values = $model->toArray();
+                        unset($values["_id"]);
+                        $other->setAll($values);
+                    }
+
+                    function show(Model $model, string $name): void {
+                        echo $model->get($name);
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'anIntegerLikeTaintedKeyOfAnArrayOfMany' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        $list = ["0" => $values["key1"], "1" => $values["key2"], "19" => $values["key19"]];
+                        unset($list[0]);
+                        echo $list["19"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyWrappedAfterUnsets' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    class Holder {
+                        /** @var array<array-key, string> */
+                        public array $data = [];
+                    }
+
+                    /**
+                     * @param array<array-key, string> $values
+                     * @return array<array-key, string>
+                     */
+                    function withoutTwo(array $values): array {
+                        unset($values["key2"], $values["_id"]);
+                        $GLOBALS["calls"] = 1;
+                        return $values;
+                    }
+
+                    function save(Row $row, Holder $holder): void {
+                        $wrapped = ["values" => $row->toArray(), "other" => ["safe" => "safe"]];
+                        $merged = array_merge($wrapped["values"], ["more" => "safe"]);
+                        $values = withoutTwo($merged);
+                        if (rand(0, 1)) {
+                            unset($values["key3"]);
+                        }
+                        $again = ["values" => $values, "other" => ["safe" => "safe"]];
+                        $holder->data = $again["values"];
+                    }
+
+                    function show(Holder $holder): void {
+                        $data = $holder->data;
+                        echo $data["key17"] ?? "";
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyCopiedByALoopBetweenUnsets' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    /**
+                     * @param array<string, string> $values
+                     * @return array<string, string>
+                     */
+                    function withoutOne(array $values): array {
+                        unset($values["key1"]);
+                        return $values;
+                    }
+
+                    function show(Row $row): void {
+                        $copy = [];
+                        foreach (withoutOne($row->toArray()) as $key => $value) {
+                            $copy[$key] = $value;
+                        }
+                        unset($copy["key14"]);
+                        $next = $copy;
+                        unset($next["key10"]);
+                        $last = $next;
+                        unset($last["key15"]);
+                        echo $last["key12"];
+                    }',
+                'error_message' => 'TaintedHtml',
+            ],
+            'aTaintedKeyOfAnArrayOfManyInALoopOfUnsets' => [
+                'code' => '<?php' . self::getRowOfManyKeys() . '
+                    function show(Row $row): void {
+                        $values = $row->toArray();
+                        while (rand(0, 1)) {
+                            unset($values["_id"]);
+                            unset($values["id"]);
+                        }
+                        echo $values["key19"];
+                    }',
                 'error_message' => 'TaintedHtml',
             ],
             'specializedFetchOfOneKeyWhereManyKeyedArraysConvergeTakesItsValue' => [
