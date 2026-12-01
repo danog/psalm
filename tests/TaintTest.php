@@ -9552,6 +9552,40 @@ final class TaintTest extends TestCase
                     $value = htmlspecialchars($value, ENT_QUOTES);
                     echo $value;',
             ],
+            'magicPropertyOfASubclassLeavesTheOthersOfItsParent' => [
+                'code' => '<?php
+                    /** @psalm-no-seal-properties */
+                    abstract class Bag {
+                        /** @var array<string, mixed> */
+                        protected array $properties = [];
+
+                        public function __get(string $name): mixed {
+                            return $this->properties[$name];
+                        }
+
+                        public function __set(string $name, mixed $value): void {
+                            $this->properties[$name] = $value;
+                        }
+
+                        public function get(string $name): mixed {
+                            return $this->properties[$name] ?? null;
+                        }
+                    }
+
+                    /** @property string $category
+                     * @property string $title */
+                    class Query extends Bag {}
+
+                    class SubQuery extends Query {}
+
+                    function show(Query $query): void {
+                        echo $query->title;
+                    }
+
+                    $query = new SubQuery();
+                    $query->category = (string) $_GET["x"];
+                    show($query);',
+            ],
             'taintFreeByRefParamOverwrittenBeforeReturning' => [
                 'code' => '<?php
                     function fill(string &$out): void {
@@ -11187,6 +11221,76 @@ final class TaintTest extends TestCase
     public static function providerInvalidCodeParse(): array
     {
         return [
+            'taintedMagicPropertyOfASubclassReadThroughItsParent' => [
+                'code' => '<?php
+                    /** @psalm-no-seal-properties */
+                    abstract class Bag {
+                        /** @var array<string, mixed> */
+                        protected array $properties = [];
+
+                        public function __get(string $name): mixed {
+                            return $this->properties[$name];
+                        }
+
+                        public function __set(string $name, mixed $value): void {
+                            $this->properties[$name] = $value;
+                        }
+
+                        public function get(string $name): mixed {
+                            return $this->properties[$name] ?? null;
+                        }
+                    }
+
+                    /** @property string $category
+                     * @property string $title */
+                    class Query extends Bag {}
+
+                    class SubQuery extends Query {}
+
+                    function show(Query $query): void {
+                        echo $query->category;
+                    }
+
+                    $query = new SubQuery();
+                    $query->category = (string) $_GET["x"];
+                    show($query);',
+                'error_message' => 'TaintedHtml',
+            ],
+            'taintedMagicPropertySetThroughAParentReadThroughASubclass' => [
+                'code' => '<?php
+                    /** @psalm-no-seal-properties */
+                    abstract class Bag {
+                        /** @var array<string, mixed> */
+                        protected array $properties = [];
+
+                        public function __get(string $name): mixed {
+                            return $this->properties[$name];
+                        }
+
+                        public function __set(string $name, mixed $value): void {
+                            $this->properties[$name] = $value;
+                        }
+
+                        public function get(string $name): mixed {
+                            return $this->properties[$name] ?? null;
+                        }
+                    }
+
+                    /** @property string $category
+                     * @property string $title */
+                    class Query extends Bag {}
+
+                    class SubQuery extends Query {}
+
+                    function fill(Query $query): void {
+                        $query->category = (string) $_GET["x"];
+                    }
+
+                    $query = new SubQuery();
+                    fill($query);
+                    echo $query->category;',
+                'error_message' => 'TaintedHtml',
+            ],
             'overrideRedeclaringTheTemplateOfAnInheritedParameterTypeReturnsTheArgument' => [
                 'code' => '<?php
                     interface P {

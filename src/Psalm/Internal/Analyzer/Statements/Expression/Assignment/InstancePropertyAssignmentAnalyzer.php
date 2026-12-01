@@ -822,9 +822,10 @@ final class InstancePropertyAssignmentAnalyzer
 
     /**
      * Links what is set to instance property $prop_name through class $fq_class_name, from the node of the
-     * assignment to the node of the property of the class (see taintUnspecializedProperty()), to its parent classes
-     * and subclasses: the property of the class is that of its parents too, what they read gets what is set through
-     * it. And what is set through it may be set to an object of a subclass: what the subclasses read gets it too.
+     * assignment to the node of the property of the class (see taintUnspecializedProperty()), to its parent classes,
+     * its interfaces and its subclasses: the property of the class is that of its parents too, what they read gets
+     * what is set through it. And what is set through it may be set to an object of a subclass: what the subclasses
+     * read of it gets it too.
      */
     public static function taintInheritedProperty(
         Codebase $codebase,
@@ -855,6 +856,19 @@ final class InstancePropertyAssignmentAnalyzer
             $class_property_node = $ancestor_property_node;
         }
 
+        foreach (self::getPropertyInterfaces($codebase, $fq_class_name, $prop_name) as $interface) {
+            $interface_property_node = DataFlowNode::getForPropertyFetch($interface . '::$' . $prop_name);
+
+            $graph->addNode($interface_property_node);
+            $graph->addPath(
+                $property_node,
+                $interface_property_node,
+                'property-assignment',
+                $added_taints,
+                $removed_taints,
+            );
+        }
+
         if ($codebase->classlike_storage_provider->has($fq_class_name)
             && !$codebase->classlike_storage_provider->get($fq_class_name)->final
         ) {
@@ -875,8 +889,8 @@ final class InstancePropertyAssignmentAnalyzer
 
     /**
      * The parent classes of $fq_class_name sharing its instance property $prop_name, the nearest first: those having
-     * it, unless it is private there or in a class below (a class declaring it again still shares it, unless
-     * $through_redeclarations is false)
+     * it, unless it is private there or in a class below, or it is magic there but not below (a class declaring it
+     * again still shares it, unless $through_redeclarations is false)
      *
      * @return list<string>
      * @psalm-capabilities read-props
@@ -905,7 +919,9 @@ final class InstancePropertyAssignmentAnalyzer
             $parent_declaring_class = $parent_storage->declaring_property_ids[$prop_name] ?? null;
 
             if ($parent_declaring_class === null
-                || self::isPrivateProperty($codebase, $parent_declaring_class, $prop_name)
+                ? isset($storage->declaring_property_ids[$prop_name])
+                    || !self::hasMagicProperty($parent_storage, $prop_name)
+                : self::isPrivateProperty($codebase, $parent_declaring_class, $prop_name)
             ) {
                 break;
             }
@@ -915,6 +931,57 @@ final class InstancePropertyAssignmentAnalyzer
         }
 
         return $ancestors;
+    }
+
+    /**
+     * The interfaces of $fq_class_name documenting its instance property $prop_name, when it doesn't declare it itself
+     *
+     * @return list<string>
+     * @psalm-capabilities read-props
+     */
+    public static function getPropertyInterfaces(Codebase $codebase, string $fq_class_name, string $prop_name): array
+    {
+        if (!$codebase->classlike_storage_provider->has($fq_class_name)) {
+            return [];
+        }
+
+        $storage = $codebase->classlike_storage_provider->get($fq_class_name);
+        $interfaces = [];
+
+        foreach ($storage->class_implements + $storage->parent_interfaces as $interface_lc => $_) {
+            if ($codebase->classlike_storage_provider->has($interface_lc)) {
+                $interface_storage = $codebase->classlike_storage_provider->get($interface_lc);
+
+                if (self::hasPropertyTag($interface_storage, $prop_name)
+                    || isset($interface_storage->declaring_property_ids[$prop_name])
+                ) {
+                    $interfaces[] = $interface_storage->name;
+                }
+            }
+        }
+
+        return $interfaces;
+    }
+
+    /**
+     * @psalm-mutation-free
+     */
+    private static function hasPropertyTag(ClassLikeStorage $storage, string $prop_name): bool
+    {
+        return isset($storage->pseudo_property_get_types['$' . $prop_name])
+            || isset($storage->pseudo_property_set_types['$' . $prop_name]);
+    }
+
+    /**
+     * Whether the objects of a class not declaring the property have it through `__get` or `__set`, or a `@property`
+     *
+     * @psalm-mutation-free
+     */
+    private static function hasMagicProperty(ClassLikeStorage $storage, string $prop_name): bool
+    {
+        return isset($storage->declaring_method_ids['__get'])
+            || isset($storage->declaring_method_ids['__set'])
+            || self::hasPropertyTag($storage, $prop_name);
     }
 
     /**

@@ -1185,6 +1185,23 @@ final class AtomicPropertyFetchAnalyzer
 
                     $inheriting_node = $inherited_property_node;
                 }
+
+                foreach (InstancePropertyAssignmentAnalyzer::getPropertyInterfaces(
+                    $statements_analyzer->getCodebase(),
+                    $fq_class_name,
+                    $prop_name,
+                ) as $interface) {
+                    $inherited_property_node = DataFlowNode::getForInheritedProperty($interface . '::$' . $prop_name);
+
+                    $statements_analyzer->taint_flow_graph->addNode($inherited_property_node);
+                    $statements_analyzer->taint_flow_graph->addPath(
+                        $inherited_property_node,
+                        $localized_property_node,
+                        'property-fetch',
+                        $added_taints,
+                        $removed_taints,
+                    );
+                }
             }
         }
 
