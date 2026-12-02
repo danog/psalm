@@ -565,6 +565,17 @@ final class TaintFlowGraph extends DataFlowGraph
             return;
         }
 
+        // EXPERIMENT: a path of another type between the same nodes goes through a node of its own
+        $existing = $this->forward_edges[$from->id][$to->id] ?? null;
+        if ($existing !== null && $existing->type !== $path_type) {
+            $variant = DataFlowNode::getForPathVariant($from->id, $from, $path_type);
+            $this->addNode($variant);
+            parent::addPath($from, $variant, $path_type);
+            parent::addPath($variant, $to, '=', $added_taints, $removed_taints, $position_removed_taints, $restored_taints);
+
+            return;
+        }
+
         parent::addPath(
             $from,
             $to,
