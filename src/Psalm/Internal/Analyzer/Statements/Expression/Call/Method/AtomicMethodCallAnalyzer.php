@@ -274,6 +274,9 @@ final class AtomicMethodCallAnalyzer extends CallAnalyzer
                 $stmt,
             );
 
+            // the name may be that of no method of the class
+            $result->magic_call_classes[$fq_class_name . '::{unknown}'] = $fq_class_name;
+
             $result->return_type = Type::getMixed();
             return;
         }
@@ -300,6 +303,16 @@ final class AtomicMethodCallAnalyzer extends CallAnalyzer
             false,
             $context->insideUse(),
         );
+
+        if ($naive_method_exists && !$context->collect_initializations) {
+            $codebase->methods->addUseOfRecursiveCallResult(
+                $codebase,
+                $method_id,
+                $context,
+                $codebase->collect_locations ? new CodeLocation($source, $stmt->name) : null,
+                $statements_analyzer->getFilePath(),
+            );
+        }
 
         $fake_method_exists = false;
         // the class whose @mixin the method is found through, as the call goes through its __call()
