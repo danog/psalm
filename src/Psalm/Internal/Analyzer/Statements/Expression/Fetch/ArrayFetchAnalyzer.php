@@ -27,6 +27,7 @@ use Psalm\Internal\Codebase\TaintShadows;
 use Psalm\Internal\Codebase\VariableUseGraph;
 use Psalm\Internal\DataFlow\DataFlowNode;
 use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Perf;
 use Psalm\Internal\Type\AtomicParts;
 use Psalm\Internal\Type\Comparator\AtomicTypeComparator;
 use Psalm\Internal\Type\Comparator\TypeComparisonResult;
@@ -2277,10 +2278,12 @@ final class ArrayFetchAnalyzer
         bool $appends = false,
         bool $key_exists = false,
     ): ?TKeyedArray {
-        // a shape that may be empty is no longer once written: only a shape that can't be keeps its items
-        $existing_keys = $appends || !$type->isNonEmpty() ? null : self::getItemKeysOfAWrittenKey($type, $key_type);
+        // a shape that may be empty is no longer once written: only a shape whose keys say it can't be keeps its items
+        $has_an_item = $type->isNonEmpty() && !$type->is_non_empty;
 
-        if ($existing_keys !== null || ($key_exists && !$appends && $type->isNonEmpty())) {
+        $existing_keys = $appends || !$has_an_item ? null : self::getItemKeysOfAWrittenKey($type, $key_type);
+
+        if ($existing_keys !== null || ($key_exists && !$appends && $has_an_item)) {
             [$can_be_int, $can_be_string] = self::getKindsOfAWrittenKey($key_type);
 
             $properties = $type->properties;
@@ -2296,7 +2299,7 @@ final class ArrayFetchAnalyzer
                         null,
                         false,
                         true,
-                        512,
+                        TypeCombiner::LITERAL_LIMIT,
                         $property->possibly_undefined,
                     );
                 }
@@ -2312,10 +2315,10 @@ final class ArrayFetchAnalyzer
                 $type->from_docblock,
             );
 
-            return $shape instanceof TKeyedArray ? $shape : null;
+            return $shape instanceof TKeyedArray ? $shape->setNonEmpty() : null;
         }
 
-        if ($type->is_list || !$type->isNonEmpty()) {
+        if ($type->is_list || !$has_an_item) {
             return null;
         }
 
@@ -2337,7 +2340,15 @@ final class ArrayFetchAnalyzer
         foreach ($type->properties as $key => $property) {
             // an item the write may not have reached may still be missing
             $properties[$key] = (is_int($key) ? $can_be_int : $can_be_string)
-                ? Type::combineUnionTypes($property, $value_type, null, false, true, 512, $property->possibly_undefined)
+                ? Type::combineUnionTypes(
+                    $property,
+                    $value_type,
+                    null,
+                    false,
+                    true,
+                    TypeCombiner::LITERAL_LIMIT,
+                    $property->possibly_undefined,
+                )
                 : $property;
         }
 
@@ -2352,7 +2363,7 @@ final class ArrayFetchAnalyzer
                 ],
         );
 
-        return $shape instanceof TKeyedArray ? $shape : null;
+        return $shape instanceof TKeyedArray ? $shape->setNonEmpty() : null;
     }
 
     /**
@@ -2459,6 +2470,8 @@ final class ArrayFetchAnalyzer
             && count($type->properties) < $codebase->config->max_shaped_array_size
         ) {
             $key_values[] = new TLiteralInt(count($type->properties));
+        } elseif (!$stmt->dim && $type->fallback_params === null && $type->is_list) {
+            Perf\Collector::cap('shaped_array.size');
         }
 
         if ($key_values) {
@@ -2734,12 +2747,18 @@ final class ArrayFetchAnalyzer
                     $expected_offset_types[] = $generic_key_type->getId();
                 }
 
-                // an offset range that only partly lies within the keys is possibly valid
+                // an offset range that only partly lies within the keys is possibly valid, and reads a value of the
+                // array where it is
                 if (self::offsetRangeOverlapsKeys($offset_type->freeze(), $key_type)) {
                     $has_valid_offset = true;
-                }
 
-                $array_access_type = Type::getMixed();
+                    $array_access_type = Type::combineUnionTypes(
+                        $array_access_type,
+                        $type->getGenericValueType(),
+                    );
+                } else {
+                    $array_access_type = Type::getMixed();
+                }
             }
         }
     }

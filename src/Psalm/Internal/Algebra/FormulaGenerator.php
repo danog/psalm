@@ -51,6 +51,7 @@ use function array_diff_key;
 use function array_filter;
 use function array_keys;
 use function array_map;
+use function array_reverse;
 use function array_values;
 use function count;
 use function in_array;
@@ -79,6 +80,31 @@ final class FormulaGenerator
         bool $inside_negation = false,
         bool $cache = true,
     ): array {
+        $node_data = $cache && $source instanceof StatementsAnalyzer
+            && ($conditional instanceof PhpParser\Node\Expr\BinaryOp\BooleanAnd
+                || $conditional instanceof PhpParser\Node\Expr\BinaryOp\LogicalAnd
+                || $conditional instanceof PhpParser\Node\Expr\BinaryOp\BooleanOr
+                || $conditional instanceof PhpParser\Node\Expr\BinaryOp\LogicalOr)
+            ? $source->node_data
+            : null;
+
+        // an `||` or `&&` chain asks for the formula of each of its left operands, which hold the rest of the chain
+        $cached_formula = $node_data?->getFormula($conditional);
+
+        if ($cached_formula !== null && $cached_formula[1] === $inside_negation) {
+            [$cached_conditional_id, , $cached_clauses] = $cached_formula;
+
+            return $cached_conditional_id === $conditional_object_id
+                ? $cached_clauses
+                : array_map(
+                    static fn(Clause $clause): Clause => $clause->withConditionalId(
+                        $cached_conditional_id,
+                        $conditional_object_id,
+                    ),
+                    $cached_clauses,
+                );
+        }
+
         if ($conditional instanceof PhpParser\Node\Expr\BinaryOp\BooleanAnd ||
             $conditional instanceof PhpParser\Node\Expr\BinaryOp\LogicalAnd
         ) {
@@ -119,7 +145,14 @@ final class FormulaGenerator
                 ));
             }
 
-            return [...$left_assertions, ...$right_assertions];
+            $clauses = [...$left_assertions, ...$right_assertions];
+
+            $node_data?->setFormula($conditional, $conditional_object_id, $inside_negation, $clauses);
+            // only the next level of the chain reads them again
+            $node_data?->forgetFormula($conditional->left);
+            $node_data?->forgetFormula($conditional->right);
+
+            return $clauses;
         }
 
         if ($conditional instanceof PhpParser\Node\Expr\BinaryOp\BooleanOr ||
@@ -172,7 +205,63 @@ final class FormulaGenerator
                 );
             }
 
-            return Algebra::combineOredClauses($left_clauses, $right_clauses, $conditional_object_id);
+            $clauses = Algebra::combineOredClauses($left_clauses, $right_clauses, $conditional_object_id);
+
+            $node_data?->setFormula($conditional, $conditional_object_id, $inside_negation, $clauses);
+            // only the next level of the chain reads them again
+            $node_data?->forgetFormula($conditional->left);
+            $node_data?->forgetFormula($conditional->right);
+
+            return $clauses;
+        }
+
+        // `$a xor $b` is `($a || $b) && (!$a || !$b)`; both sides always run, unlike those of `||`
+        if ($conditional instanceof PhpParser\Node\Expr\BinaryOp\LogicalXor
+            && !self::getAssignedVarIds($conditional->left, $this_class_name, self::getNodeData($source))
+            && !self::getAssignedVarIds($conditional->right, $this_class_name, self::getNodeData($source))
+        ) {
+            $and_expr = new VirtualBooleanAnd(
+                new VirtualBooleanOr($conditional->left, $conditional->right, $conditional->getAttributes()),
+                new VirtualBooleanOr(
+                    new VirtualBooleanNot($conditional->left, $conditional->left->getAttributes()),
+                    new VirtualBooleanNot($conditional->right, $conditional->right->getAttributes()),
+                    $conditional->getAttributes(),
+                ),
+                $conditional->getAttributes(),
+            );
+
+            // a long chain doubles the clauses with each operand: it then asserts nothing, as before
+            try {
+                $xor_clauses = self::getFormula(
+                    $conditional_object_id,
+                    $conditional_object_id,
+                    $and_expr,
+                    $this_class_name,
+                    $source,
+                    $codebase,
+                    $inside_negation,
+                    false,
+                );
+            } catch (ComplicatedExpressionException) {
+                $xor_clauses = null;
+            }
+
+            if ($xor_clauses !== null) {
+                // the halves of the expansion are no conditions of their own: one that is already known doesn't make
+                // the xor redundant
+                return array_map(
+                    static fn(Clause $clause): Clause => new Clause(
+                        $clause->possibilities,
+                        $clause->creating_conditional_id,
+                        $clause->creating_object_id,
+                        $clause->wedge,
+                        $clause->reconcilable,
+                        true,
+                        $clause->redefined_vars,
+                    ),
+                    $xor_clauses,
+                );
+            }
         }
 
         if ($conditional instanceof PhpParser\Node\Expr\BinaryOp\Identical
@@ -356,6 +445,7 @@ final class FormulaGenerator
                     $source,
                     $codebase,
                     !$inside_negation,
+                    $cache,
                 ),
             );
         }
@@ -829,14 +919,27 @@ final class FormulaGenerator
         foreach ([[$conditional->left, $conditional->right], [$conditional->right, $conditional->left]] as $operands) {
             [$nullsafe_operand, $other_operand] = $operands;
 
-            if (!$nullsafe_operand instanceof PhpParser\Node\Expr\NullsafePropertyFetch) {
+            if (!$nullsafe_operand instanceof PhpParser\Node\Expr\NullsafePropertyFetch
+                && !$nullsafe_operand instanceof PhpParser\Node\Expr\NullsafeMethodCall
+            ) {
                 continue;
             }
 
             $other_operand_type = $source->node_data->getType($other_operand);
 
             if ($other_operand_type && !self::canBeNull($other_operand_type)) {
-                return ExpressionIdentifier::getExtendedVarId($nullsafe_operand->var, $this_class_name, $source);
+                $receiver_id = ExpressionIdentifier::getExtendedVarId(
+                    $nullsafe_operand->var,
+                    $this_class_name,
+                    $source,
+                );
+
+                // the call may have changed the receiver, so what it was when called says nothing about it afterwards
+                return $receiver_id !== null
+                    && $nullsafe_operand instanceof PhpParser\Node\Expr\NullsafeMethodCall
+                    && self::argumentsMayReassign($nullsafe_operand, $receiver_id, $this_class_name, $source)
+                    ? null
+                    : $receiver_id;
             }
         }
 
@@ -876,19 +979,30 @@ final class FormulaGenerator
         ?string $this_class_name,
         ?NodeDataProvider $node_data,
     ): array {
-        if (!$expr instanceof PhpParser\Node\Expr\BinaryOp\BooleanOr
-            && !$expr instanceof PhpParser\Node\Expr\BinaryOp\LogicalOr
+        $right_sides = [];
+
+        while ($expr instanceof PhpParser\Node\Expr\BinaryOp\BooleanOr
+            || $expr instanceof PhpParser\Node\Expr\BinaryOp\LogicalOr
         ) {
+            $right_sides[] = $expr->right;
+            $expr = $expr->left;
+        }
+
+        if (!$right_sides) {
             return [];
         }
 
-        return [
-            ...self::getVarsAssignedByOredRightSides($expr->left, $this_class_name, $node_data),
-            ...array_diff_key(
-                self::getAssignedVarIds($expr->right, $this_class_name, $node_data),
-                self::getAssignedVarIds($expr->left, $this_class_name, $node_data),
-            ),
-        ];
+        // what the sides on the left of each right side assign, from the leftmost one
+        $left_assigned_var_ids = self::getAssignedVarIds($expr, $this_class_name, $node_data);
+        $var_ids = [];
+
+        foreach (array_reverse($right_sides) as $right_side) {
+            $right_assigned_var_ids = self::getAssignedVarIds($right_side, $this_class_name, $node_data);
+            $var_ids = [...$var_ids, ...array_diff_key($right_assigned_var_ids, $left_assigned_var_ids)];
+            $left_assigned_var_ids += $right_assigned_var_ids;
+        }
+
+        return $var_ids;
     }
 
     /**

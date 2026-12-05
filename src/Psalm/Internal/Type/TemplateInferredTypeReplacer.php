@@ -117,7 +117,13 @@ final class TemplateInferredTypeReplacer
                 $atomic_type = self::expandStaticOfCall($codebase, $atomic_type, $template_result);
             }
 
-            $atomic_type = $atomic_type->replaceTemplateTypesWithArgTypes($template_result, $codebase);
+            $replaced_type = $atomic_type->replaceTemplateTypesWithArgTypes($template_result, $codebase);
+
+            $atomic_type = $codebase
+                && $atomic_type instanceof TGenericObject
+                && $replaced_type instanceof TGenericObject
+                ? StarProjection::readStars($atomic_type, $replaced_type, $template_result, $codebase)
+                : $replaced_type;
 
             if ($atomic_type instanceof TTemplateParam) {
                 $template_type = self::replaceTemplateParam(
@@ -752,7 +758,9 @@ final class TemplateInferredTypeReplacer
             $is_decidable = true;
 
             $l = $template_type->getAtomicTypes();
-            foreach (isset($l['mixed']) ? [$l['mixed']] : $l as $candidate_atomic_type) {
+            $candidates = array_values(isset($l['mixed']) ? [$l['mixed']] : $l);
+
+            while (($candidate_atomic_type = array_shift($candidates)) !== null) {
                 $candidate = new Union([$candidate_atomic_type]);
                 $comparison_result = new TypeComparisonResult();
                 if (UnionTypeComparator::isOfConditionalType(
@@ -762,6 +770,16 @@ final class TemplateInferredTypeReplacer
                     $comparison_result,
                 )) {
                     $matching_if_types[] = $candidate_atomic_type;
+
+                    continue;
+                }
+
+                // an iterable not of the condition as a whole is an array or a Traversable, each of which may be
+                if ($candidate_atomic_type instanceof TIterable
+                    && !$candidate_atomic_type->extra_types
+                    && !$conditional_type->isNever()
+                ) {
+                    $candidates = [...$candidates, ...AtomicParts::splitIterable($candidate_atomic_type, $codebase)];
 
                     continue;
                 }

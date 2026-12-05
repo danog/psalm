@@ -11,6 +11,10 @@ use Psalm\Tests\Traits\InvalidCodeAnalysisTestTrait;
 use Psalm\Tests\Traits\ValidCodeAnalysisTestTrait;
 
 use function array_column;
+use function array_map;
+use function hrtime;
+use function implode;
+use function range;
 
 use const DIRECTORY_SEPARATOR;
 
@@ -52,6 +56,198 @@ final class SwitchTypeTest extends TestCase
             ['ParadoxicalCondition'],
             array_column(IssueBuffer::getIssuesDataForFile($file_path), 'type'),
         );
+    }
+
+    public function testGroupOfHundredsOfCasesFallingThroughIsAnalysedQuickly(): void
+    {
+        $labels = array_map(static fn(int $i): string => '"k' . $i . '"', range(0, 199));
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                function f(string $s): int {
+                    switch ($s) {
+                        case ' . implode(":\ncase ", $labels) . ':
+                            /** @psalm-check-type-exact $s = ' . implode('|', $labels) . ' */;
+                            return 1;
+                    }
+
+                    return 0;
+                }',
+        );
+
+        $start = hrtime(true);
+        $this->analyzeFile('somefile.php', new Context());
+        $nanoseconds = hrtime(true) - $start;
+
+        // the labels before each label used to be analysed again for it: tens of seconds
+        $this->assertLessThan(5_000_000_000, $nanoseconds);
+    }
+
+    /**
+     * Sixty `case "kN": return N;` (N from 0), the first ones with a group and a fall-through
+     *
+     * @psalm-pure
+     */
+    private static function sixtyReturningCases(): string
+    {
+        $cases = array_map(static fn(int $i): string => 'case "k' . $i . '": return ' . $i . ";\n", range(0, 59));
+        $cases[3] = "case \"k3\": case \"k4\": return 3;\n";
+        $cases[4] = '';
+        $cases[5] = "case \"k5\":\n";
+
+        return implode('', $cases);
+    }
+
+    /**
+     * @return non-empty-string
+     * @psalm-pure
+     */
+    private static function sixtyFourLabels(): string
+    {
+        return implode('|', array_map(static fn(int $i): string => '"k' . $i . '"', range(0, 63)));
+    }
+
+    public function testDefaultAfterMoreThanFiftyCasesKnowsTheyDidNotMatch(): void
+    {
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /** @param ' . self::sixtyFourLabels() . ' $s */
+                function f(string $s): int {
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                        default:
+                            /** @psalm-check-type-exact $s = "k60"|"k61"|"k62"|"k63" */;
+                            return -1;
+                    }
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testCodeAfterMoreThanFiftyReturningCasesKnowsTheyDidNotMatch(): void
+    {
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /** @param ' . self::sixtyFourLabels() . ' $s */
+                function f(string $s): int {
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                    }
+
+                    /** @psalm-check-type-exact $s = "k60"|"k61"|"k62"|"k63" */;
+                    return -1;
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testConditionOfACaseAfterMoreThanFiftyCasesKnowsTheyDidNotMatch(): void
+    {
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /** @param "k60"|"k61"|"k62"|"k63" $s */
+                function g(string $s): string {
+                    return $s;
+                }
+
+                /** @param ' . self::sixtyFourLabels() . ' $s */
+                function f(string $s): int {
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                        case g($s):
+                            return -1;
+                    }
+
+                    return -2;
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testCaseAfterMoreThanFiftyCasesCombinesTheirNegationsWithTheClausesBefore(): void
+    {
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                function f(string $s, bool $b): int {
+                    if ($s !== "k0" && !$b) {
+                        return -1;
+                    }
+
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                        case "k60":
+                            /** @psalm-check-type-exact $b = true */;
+                            return 60;
+                    }
+
+                    return -2;
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testLabelRepeatedAfterMoreThanFiftyCasesIsParadoxical(): void
+    {
+        $this->project_analyzer->getConfig()->throw_exception = false;
+
+        $file_path = self::$src_dir_path . 'somefile.php';
+        $this->addFile(
+            $file_path,
+            '<?php
+                function f(string $s): int {
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                        case "k1":
+                            return -1;
+                    }
+
+                    return -2;
+                }',
+        );
+
+        $this->analyzeFile($file_path, new Context(), false);
+
+        self::assertSame(
+            ['ParadoxicalCondition'],
+            array_column(IssueBuffer::getIssuesDataForFile($file_path), 'type'),
+        );
+    }
+
+    public function testCaseAssigningTheSwitchVariableAfterMoreThanFiftyCasesForgetsTheirNegations(): void
+    {
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /** @return "k0"|"k1" */
+                function g(): string {
+                    return "k1";
+                }
+
+                /** @param ' . self::sixtyFourLabels() . ' $s */
+                function f(string $s): int {
+                    switch ($s) {
+                        ' . self::sixtyReturningCases() . '
+                        case ($s = g()):
+                            return -1;
+                        case "k0":
+                            /** @psalm-check-type-exact $s = "k0" */;
+                            return -2;
+                    }
+
+                    return -3;
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
     }
 
     /**
@@ -99,6 +295,188 @@ final class SwitchTypeTest extends TestCase
                                 break;
                             default:
                                 /** @psalm-check-type-exact $a = "x" */;
+                        }
+                    }',
+            ],
+            'groupedLiteralCasesNarrowTheirBodyAndTheCasesAfterThem' => [
+                'code' => '<?php
+                    const G = "g";
+
+                    final class K {
+                        const A = "ka";
+                        const I = 7;
+                    }
+
+                    /** @param "a"|"b"|"c"|"d"|"e"|"g"|"ka" $s */
+                    function f(string $s): void {
+                        switch ($s) {
+                            case "a":
+                            case G:
+                            case K::A:
+                            case "b":
+                                /** @psalm-check-type-exact $s = "a"|"b"|"g"|"ka" */;
+                                break;
+                            case "c":
+                                /** @psalm-check-type-exact $s = "c" */;
+                                break;
+                            default:
+                                /** @psalm-check-type-exact $s = "d"|"e" */;
+                        }
+                    }
+
+                    function g(int $i): void {
+                        switch ($i) {
+                            case -1:
+                            case 0:
+                            case K::I:
+                            case 3:
+                                /** @psalm-check-type-exact $i = -1|0|3|7 */;
+                                return;
+                        }
+
+                        /** @psalm-check-type-exact $i = int */;
+                    }',
+            ],
+            'groupedCasesFallingThroughStatementsRunThemWhereTheirLabelsMatch' => [
+                'code' => '<?php
+                    function f(string $s): void {
+                        $x = null;
+
+                        switch ($s) {
+                            case "a":
+                                $x = 1;
+                            case "b":
+                            case "c":
+                                /** @psalm-check-type-exact $x = 1|null */;
+                                echo "c";
+                            case "d":
+                            case "e":
+                                /** @psalm-check-type-exact $s = "a"|"b"|"c"|"d"|"e" */;
+                                break;
+                            case "f":
+                                return;
+                        }
+
+                        /** @psalm-check-type-exact $x = 1|null */;
+                    }',
+            ],
+            'groupedCasesOnAPropertyAnOffsetOrACall' => [
+                'code' => '<?php
+                    final class P {
+                        public string $p = "";
+                        /** @var array{k: string} */
+                        public array $arr = ["k" => ""];
+
+                        public function q(): string {
+                            return "";
+                        }
+
+                        public function onProperty(): void {
+                            switch ($this->p) {
+                                case "a":
+                                case "b":
+                                case "c":
+                                    $p = $this->p;
+                                    /** @psalm-check-type-exact $p = "a"|"b"|"c" */;
+                                    return;
+                            }
+
+                            $p = $this->p;
+                            /** @psalm-check-type-exact $p = string */;
+                        }
+
+                        public function onOffset(): void {
+                            switch ($this->arr["k"]) {
+                                case "a":
+                                case "b":
+                                case "c":
+                                    $k = $this->arr["k"];
+                                    /** @psalm-check-type-exact $k = "a"|"b"|"c" */;
+                                    return;
+                            }
+                        }
+
+                        public function onCall(): int {
+                            switch ($this->q()) {
+                                case "a":
+                                case "b":
+                                case "c":
+                                    return 1;
+                                case "d":
+                                    return 2;
+                            }
+
+                            return 0;
+                        }
+                    }',
+            ],
+            'groupedCasesWithADefaultAmongThem' => [
+                'code' => '<?php
+                    /** @param "a"|"b"|"c"|"d"|"e" $s */
+                    function f(string $s): void {
+                        switch ($s) {
+                            case "a":
+                            default:
+                            case "b":
+                            case "c":
+                                /** @psalm-check-type-exact $s = "a"|"b"|"c"|"d"|"e" */;
+                                break;
+                            case "d":
+                                /** @psalm-check-type-exact $s = "d" */;
+                        }
+                    }',
+            ],
+            'groupedCasesAssigningInTheirLabelsAreComparedOneAfterTheOther' => [
+                'code' => '<?php
+                    final class A {
+                        const L = "a";
+                    }
+
+                    final class B {
+                        const L = "b";
+                    }
+
+                    function f(string $s): void {
+                        switch ($s) {
+                            case ($o = new A)::L:
+                            case ($o = new B)::L:
+                            case "c":
+                                /** @psalm-check-type-exact $o = A|B */;
+                        }
+                    }',
+            ],
+            'groupedCasesThatContinueOrBreakALoop' => [
+                'code' => '<?php
+                    /** @param list<string> $l */
+                    function f(array $l): void {
+                        foreach ($l as $s) {
+                            switch ($s) {
+                                case "a":
+                                case "b":
+                                case "c":
+                                    continue 2;
+                                case "d":
+                                case "e":
+                                case "f":
+                                    break;
+                                default:
+                                    break 2;
+                            }
+
+                            /** @psalm-check-type-exact $s = "d"|"e"|"f" */;
+                        }
+                    }',
+            ],
+            'groupedCasesCoveringEverySubjectValueNeedNoReturnAfterTheSwitch' => [
+                'code' => '<?php
+                    /** @param "a"|"b"|"c"|"d" $s */
+                    function f(string $s): int {
+                        switch ($s) {
+                            case "a":
+                            case "b":
+                            case "c":
+                            case "d":
+                                return 1;
                         }
                     }',
             ],
@@ -285,6 +663,25 @@ final class SwitchTypeTest extends TestCase
 
                     $rest = $letter;',
                 'assertions' => ['$rest===' => "'c'"],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'assignmentThroughAReferenceInACaseIsNotSeenByTheNextCase' => [
+                'code' => '<?php
+                    function f(int $n, mixed $x, mixed $y): void {
+                        $alias = &$n;
+                        switch ($x) {
+                            case "a":
+                                break;
+                            case $y:
+                                $alias = "str";
+                                break;
+                            case "b":
+                                /** @psalm-check-type-exact $n = int */;
+                                break;
+                        }
+                    }',
+                'assertions' => [],
                 'ignored_issues' => [],
                 'php_version' => '8.0',
             ],
@@ -706,6 +1103,21 @@ final class SwitchTypeTest extends TestCase
                         }
                     }',
             ],
+            'switchOnAnOffsetNarrowsTheArray' => [
+                'code' => '<?php
+                    /** @param array{type: string, n: int} $m */
+                    function f(array $m): void {
+                        switch ($m["type"]) {
+                            case "a":
+                            case "b":
+                                /** @psalm-check-type-exact $m = array{n: int, type: "a"|"b"} */
+                                break;
+                            case "c":
+                                /** @psalm-check-type-exact $m = array{n: int, type: "c"} */
+                                break;
+                        }
+                    }',
+            ],
             'switchNarrowsAnArrayKeyToTheNonNumericStringsOfItsCases' => [
                 'code' => '<?php
                     /** @return array-key */
@@ -1095,6 +1507,43 @@ final class SwitchTypeTest extends TestCase
                                 break;
                         }
                     }',
+            ],
+            'aLongFallThroughGroupNarrowsToItsLabels' => [
+                'code' => '<?php
+                    function f(string $s): string {
+                        switch ($s) {
+                            case "a":
+                            case "b":
+                            case "c":
+                            case "d":
+                            case "e":
+                            case "f":
+                            case "g":
+                                /** @psalm-check-type-exact $s = "a"|"b"|"c"|"d"|"e"|"f"|"g" */
+                                return $s;
+                        }
+
+                        /** @psalm-check-type-exact $s = string */
+                        return "";
+                    }
+
+                    function g(int|string $s): int {
+                        switch ($s) {
+                            case 1:
+                            case 2:
+                            case "a":
+                            case 3:
+                            case "b":
+                            case 4:
+                                /** @psalm-check-type-exact $s = "a"|"b"|1|2|3|4 */
+                                return 1;
+                            default:
+                                return 2;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
             ],
             'switchManyGetClass' => [
                 'code' => '<?php
@@ -2225,6 +2674,54 @@ final class SwitchTypeTest extends TestCase
                     }',
                 'error_message' => 'RedundantConditionGivenDocblockType - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:34',
             ],
+            'groupedCasesRepeatingALabel' => [
+                'code' => '<?php
+                    function f(string $s): void {
+                        switch ($s) {
+                            case "a":
+                            case "b":
+                            case "a":
+                            case "c":
+                                echo $s;
+                                break;
+                        }
+                    }',
+                'error_message' => 'TypeDoesNotContainType - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:34',
+            ],
+            'groupedCasesWithALabelTheSubjectCannotBe' => [
+                'code' => '<?php
+                    /** @param "a"|"b" $s */
+                    function f(string $s): void {
+                        switch ($s) {
+                            case "a":
+                            case "z":
+                            case "b":
+                                echo $s;
+                                break;
+                        }
+                    }',
+                'error_message' => 'DocblockTypeContradiction - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:34',
+            ],
+            'groupedCasesOnAPropertyRepeatingALabelOfAnEarlierGroup' => [
+                'code' => '<?php
+                    final class P {
+                        public string $p = "";
+
+                        public function f(): void {
+                            switch ($this->p) {
+                                case "a":
+                                case "b":
+                                case "c":
+                                    return;
+                                case "d":
+                                case "b":
+                                case "e":
+                                    echo $this->p;
+                            }
+                        }
+                    }',
+                'error_message' => 'TypeDoesNotContainType - src' . DIRECTORY_SEPARATOR . 'somefile.php:12:38',
+            ],
             'switchTrueCaseThatReassignsAVariableDropsTheEarlierNegations' => [
                 'code' => '<?php
                     final class O {
@@ -2981,6 +3478,21 @@ final class SwitchTypeTest extends TestCase
                     }',
                 'error_message' => 'RedundantCondition - src' . DIRECTORY_SEPARATOR . 'somefile.php:10',
                 'error_levels' => ['ParadoxicalCondition'],
+            ],
+            'earlierLabelTestedInTheBodyOfACaseOnAVariable' => [
+                'code' => '<?php
+                    function f(string $s, string $t): void {
+                        switch ($s) {
+                            case "a":
+                                break;
+                            case $t:
+                                if ($s === "a") {
+                                    echo "unreachable";
+                                }
+                                break;
+                        }
+                    }',
+                'error_message' => 'ParadoxicalCondition - src' . DIRECTORY_SEPARATOR . 'somefile.php:7',
             ],
             'repeatedCaseValue' => [
                 'code' => '<?php

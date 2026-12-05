@@ -10,6 +10,7 @@ use Psalm\Codebase;
 use Psalm\Internal\Codebase\ClassConstantByWildcardResolver;
 use Psalm\Internal\Codebase\InternalCallMapHandler;
 use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Perf;
 use Psalm\Internal\Type\Comparator\AtomicTypeComparator;
 use Psalm\Internal\Type\Comparator\CallableTypeComparator;
 use Psalm\Storage\Assertion;
@@ -698,7 +699,9 @@ final class SimpleAssertionReconciler extends Reconciler
     {
         // more shapes than are kept apart combine back into this one
         if (count($shape->properties) > TypeCombiner::MAX_DISJOINT_SHAPES) {
-            return $shape;
+            Perf\Collector::cap('shapes.disjoint');
+
+            return $shape->setNonEmpty();
         }
 
         $shapes = [];
@@ -827,8 +830,12 @@ final class SimpleAssertionReconciler extends Reconciler
                         $existing_var_type->removeType('array');
                         $existing_var_type->addType($array_atomic_type);
                     }
+                } elseif ($count <= $prop_min_count) {
+                    $redundant = true;
                 } else {
                     $redundant = false;
+                    $existing_var_type->removeType('array');
+                    $existing_var_type->addType($array_atomic_type->setNonEmpty());
                 }
             }
 
@@ -2374,6 +2381,26 @@ final class SimpleAssertionReconciler extends Reconciler
     }
 
     /**
+     * Whether an array of these keys can be a list: a template's keys are those of its bound
+     *
+     * @psalm-pure
+     */
+    private static function keyCanBeInt(Union $key_type): bool
+    {
+        if ($key_type->hasArrayKey() || $key_type->hasInt()) {
+            return true;
+        }
+
+        foreach ($key_type->getAtomicTypes() as $key_atomic) {
+            if ($key_atomic instanceof TTemplateParam && self::keyCanBeInt($key_atomic->as)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param   string[]  $suppressed_issues
      * @param Reconciler::RECONCILIATION_* $failed_reconciliation
      */
@@ -2431,9 +2458,7 @@ final class SimpleAssertionReconciler extends Reconciler
                     $type = $type->getGenericArrayType();
                 }
 
-                if ($type->type_params[0]->hasArrayKey()
-                    || $type->type_params[0]->hasInt()
-                ) {
+                if (self::keyCanBeInt($type->type_params[0])) {
                     if ($type instanceof TNonEmptyArray || $is_non_empty) {
                         $array_types[] = Type::getNonEmptyListAtomic($type->type_params[1]);
                     } else {
@@ -2829,7 +2854,13 @@ final class SimpleAssertionReconciler extends Reconciler
     private static function getCallableArray(Codebase $codebase, TArray|TKeyedArray $type): ?TKeyedArray
     {
         if ($type instanceof TArray) {
-            if (Type::intersectUnionTypes($type->type_params[0], Type::getInt(), $codebase) === null) {
+            if (Type::intersectUnionTypes($type->type_params[0], Type::getInt(), $codebase) === null
+                && Type::intersectUnionTypes(
+                    self::withTemplatesAsTheirBounds($type->type_params[0]),
+                    Type::getInt(),
+                    $codebase,
+                ) === null
+            ) {
                 return null;
             }
 
@@ -2876,13 +2907,22 @@ final class SimpleAssertionReconciler extends Reconciler
 
         foreach ($callable_array->properties as $offset => $property) {
             $value = $offset === 0 ? $values[0] : $values[1];
+            $name_property = $offset === 0
+                ? new Union([new TObject(), new TNonEmptyString()])
+                : Type::getNonEmptyString();
+
+            // a template is narrowed by what it is bounded by only when it does not intersect as it is
             $item = Type::intersectUnionTypes($value, $property, $codebase)
                 // e.g. a literal-string, which may be the name of a class though Psalm has no type for both
+                ?? Type::intersectUnionTypes($value, $name_property, $codebase)
                 ?? Type::intersectUnionTypes(
-                    $value,
-                    $offset === 0
-                        ? new Union([new TObject(), new TNonEmptyString()])
-                        : Type::getNonEmptyString(),
+                    self::withTemplatesAsTheirBounds($value),
+                    $property,
+                    $codebase,
+                )
+                ?? Type::intersectUnionTypes(
+                    self::withTemplatesAsTheirBounds($value),
+                    $name_property,
                     $codebase,
                 );
 
@@ -3000,11 +3040,12 @@ final class SimpleAssertionReconciler extends Reconciler
                 $types [] = $array_atomic_type->setProperties($properties);
             } elseif ($array_atomic_type instanceof TKeyedArray
                 && !$array_atomic_type->is_list
-                && $array_atomic_type->fallback_params === null
                 && !$array_atomic_type->isNonEmpty()
             ) {
                 unset($types['array']);
-                $types [] = self::getShapesWithAnItem($array_atomic_type);
+                $types [] = $array_atomic_type->fallback_params === null
+                    ? self::getShapesWithAnItem($array_atomic_type)
+                    : $array_atomic_type->setNonEmpty();
             }
         }
 
@@ -3459,6 +3500,30 @@ final class SimpleAssertionReconciler extends Reconciler
             && !$type instanceof TDependentGetClass
             && !$type instanceof TDependentGetType
             && !$type instanceof TDependentGetDebugType;
+    }
+
+    /**
+     * @psalm-pure
+     */
+    private static function withTemplatesAsTheirBounds(Union $type): Union
+    {
+        if (!$type->hasTemplate()) {
+            return $type;
+        }
+
+        $atomic_types = [];
+
+        foreach ($type->getAtomicTypes() as $atomic_type) {
+            if ($atomic_type instanceof TTemplateParam) {
+                foreach (self::getTemplateBound($atomic_type)->getAtomicTypes() as $bound_atomic_type) {
+                    $atomic_types[] = $bound_atomic_type;
+                }
+            } else {
+                $atomic_types[] = $atomic_type;
+            }
+        }
+
+        return $type->setTypes($atomic_types);
     }
 
     /**
