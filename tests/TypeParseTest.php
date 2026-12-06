@@ -18,6 +18,7 @@ use Psalm\Type;
 use Psalm\Type\Atomic\TArray;
 use Psalm\Type\Atomic\TCallable;
 use Psalm\Type\Atomic\TClassConstant;
+use Psalm\Type\Atomic\TClosure;
 use Psalm\Type\Atomic\TConditional;
 use Psalm\Type\Atomic\TGenericObject;
 use Psalm\Type\Atomic\TInt;
@@ -1237,6 +1238,74 @@ final class TypeParseTest extends TestCase
             'callable[impure](string, int &...$_):void',
             Type::parseString('callable(string $bar, int &...$baz) : void')->toNamespacedString(null, [], null, false),
         );
+    }
+
+    public function testCallableWithOptionalByReferenceVariadicParamRoundTrips(): void
+    {
+        $closure = new Union([new TClosure([
+            new FunctionLikeParameter('a', true, Type::getInt(), is_optional: false),
+            new FunctionLikeParameter('b', true, Type::parseString('int|string'), is_variadic: true),
+        ], Type::getVoid())]);
+
+        $expected = 'Closure[impure](int &$_, int|string &...$_):void';
+        $this->assertSame($expected, $closure->getId());
+        $this->assertSame($expected, $closure->toNamespacedString(null, [], null, false));
+        $this->assertSame($expected, Type::parseString($closure->toNamespacedString(null, [], null, false))->getId());
+    }
+
+    public function testCallableWithOptionalVariadicParamRoundTrips(): void
+    {
+        $param = new FunctionLikeParameter('a', false, Type::getString(), is_variadic: true);
+        $closure = new Union([new TClosure([$param], Type::getVoid())]);
+
+        $expected = 'Closure[impure](string...):void';
+        $this->assertSame('string...', $param->getId());
+        $this->assertSame($expected, $closure->getId());
+        $this->assertSame($expected, $closure->toNamespacedString(null, [], null, false));
+        $this->assertSame($expected, Type::parseString($closure->toNamespacedString(null, [], null, false))->getId());
+    }
+
+    public function testCallableWithOptionalParamsKeepsTheOptionalMarkerInANamespace(): void
+    {
+        $type = Type::parseString('callable(int=, NS\Foo &$b=, NS\Foo ...$c): NS\Bar');
+
+        $this->assertSame('callable[impure](int=, NS\Foo &$_=, NS\Foo...):NS\Bar', $type->getId());
+        $this->assertSame(
+            'callable[impure](int=, Foo &$_=, Foo...):Bar',
+            $type->toNamespacedString('NS', [], null, false),
+        );
+        $this->assertSame(
+            'callable[impure](int=, \NS\Foo &$_=, \NS\Foo...):\NS\Bar',
+            $type->toNamespacedString(null, [], null, false),
+        );
+        $this->assertSame(
+            $type->getId(),
+            Type::parseString($type->toNamespacedString(null, [], null, false))->getId(),
+        );
+    }
+
+    public function testCallableWithASpaceAfterTheByReferenceMarkerIsTheSameAsWithout(): void
+    {
+        $expected = (string) Type::parseString('callable(I1 &$x):void');
+
+        $this->assertSame('callable[impure](I1 &$_):void', $expected);
+        $this->assertSame($expected, (string) Type::parseString('callable(I1 & $x):void'));
+        $this->assertSame(
+            (string) Type::parseString('callable(I1 &...$x):void'),
+            (string) Type::parseString('callable(I1 & ...$x):void'),
+        );
+    }
+
+    public function testCallableParamWithAByReferenceMarkerInAnUnclosedGeneric(): void
+    {
+        $this->expectException(TypeParseTreeException::class);
+        Type::parseString('callable(array<int &$x>):void');
+    }
+
+    public function testCallableParamWithAByReferenceMarkerInAnUnclosedShape(): void
+    {
+        $this->expectException(TypeParseTreeException::class);
+        Type::parseString('callable(array{a: int &$x}):void');
     }
 
     public function testCallableWithByReferenceOptionalParam(): void

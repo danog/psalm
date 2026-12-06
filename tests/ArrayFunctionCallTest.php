@@ -2209,6 +2209,23 @@ final class ArrayFunctionCallTest extends TestCase
                         return 0;
                     }',
             ],
+            'upperCaseArrayShiftReturnsTheFirstElement' => [
+                'code' => '<?php
+                    $arr = [1, "a"];
+                    $a = ARRAY_SHIFT($arr);',
+                'assertions' => [
+                    '$a===' => '1',
+                ],
+            ],
+            'upperCaseArrayFilterTakesAMode' => [
+                'code' => '<?php
+                    /** @param array<string, int> $arr */
+                    function f(array $arr): array {
+                        return ARRAY_FILTER($arr, fn(int $v, string $k): bool => $v > 0 && $k !== "", ARRAY_FILTER_USE_BOTH);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['WrongCaseFunction'],
+            ],
             'arrayShiftFunkyTKeyedArrayList' => [
                 'code' => '<?php
                     /**
@@ -2958,6 +2975,19 @@ final class ArrayFunctionCallTest extends TestCase
                             return $carry . $value["tags"];
                         }, "");
                     }',
+            ],
+            'arrayReducePossiblyInvalidItemTypeKeepsTheResultType' => [
+                'code' => '<?php
+                    class Base {}
+                    final class Child extends Base {}
+
+                    /** @param list<Base|int> $l */
+                    function f(array $l): int {
+                        $r = array_reduce($l, fn(int $c, Child $x): int => $c, 0);
+                        return $r;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['PossiblyInvalidArgument', 'UnusedClosureParam'],
             ],
             'implodeMultiDimensionalArray' => [
                 'code' => '<?php
@@ -4020,6 +4050,26 @@ final class ArrayFunctionCallTest extends TestCase
                     array_splice( $a, $b, $c );',
                 'assertions' => [
                     '$a' => 'list<string>',
+                ],
+            ],
+            'arraySpliceWithLengthZeroOrFive' => [
+                'code' => '<?php
+                    $a = [1, 2, 3];
+                    /** @var 0|5 $length */
+                    $length = 0;
+                    array_splice($a, 0, $length);',
+                'assertions' => [
+                    '$a===' => 'list<1|2|3>',
+                ],
+            ],
+            'arraySpliceWithLengthZeroOrFiveAndEmptyReplacement' => [
+                'code' => '<?php
+                    $a = [1, 2, 3];
+                    /** @var 0|5 $length */
+                    $length = 0;
+                    array_splice($a, 0, $length, []);',
+                'assertions' => [
+                    '$a===' => 'list<1|2|3>',
                 ],
             ],
             'ksortPreserveShape' => [
@@ -5606,7 +5656,7 @@ final class ArrayFunctionCallTest extends TestCase
                      * @param array<string, int> $strings
                      * @param array<array-key, int> $keys
                      * @param list<int>|array<string, int> $either
-                     * @param array{a: int} $shape
+                     * @param array{a: int, ...} $shape
                      */
                     function f(array $list, array $ints, array $strings, array $keys, array $either, array $shape, array $any, string $s): bool {
                         return array_key_exists("5", $list)
@@ -6566,6 +6616,19 @@ final class ArrayFunctionCallTest extends TestCase
                         1
                     );',
                 'error_message' => 'InvalidArgument',
+            ],
+            'arrayReduceCarryTypeOnlyPartOfTheResultUnion' => [
+                'code' => '<?php
+                    /**
+                     * @param list<int> $l
+                     * @return int|string
+                     */
+                    function f(array $l) {
+                        /** @return int|string */
+                        $fn = fn(int $c, int $x) => $x ? $c : "a";
+                        return array_reduce($l, $fn, 0);
+                    }',
+                'error_message' => 'PossiblyInvalidArgument',
             ],
             'arrayPopNotNull' => [
                 'code' => '<?php

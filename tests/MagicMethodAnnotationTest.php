@@ -516,6 +516,71 @@ final class MagicMethodAnnotationTest extends TestCase
                     '$r===' => 'M',
                 ],
             ],
+            'methodParamsWithAClosedGenericShapeOrParenthesisBeforeTheMarker' => [
+                'code' => '<?php
+                    /**
+                     * @method void generic(array<int> &$x)
+                     * @method void shape(array{a: int} &$x)
+                     * @method void parenthesized((int|string) &$x)
+                     * @method void genericVariadic(array<int>...$x)
+                     * @method void shapeVariadic(array{a: int}...$x)
+                     * @method void callableParam(callable(array<int> &$y): void $x)
+                     * @method void unsealedShape(array{a: int, ...} $x)
+                     * @method void unsealedList(list{int, ...<string>} $x)
+                     */
+                    final class C {
+                        public function __call(string $name, array $args) {
+                            return null;
+                        }
+                    }
+
+                    function f(C $c): void {
+                        $a = [1];
+                        $c->generic($a);
+                        $s = ["a" => 1];
+                        $c->shape($s);
+                        $i = 1;
+                        $c->parenthesized($i);
+                        $c->genericVariadic([1], [2]);
+                        $c->shapeVariadic(["a" => 1], ["a" => 2]);
+                        $c->callableParam(function (array &$y): void {});
+                        $c->unsealedShape(["a" => 1, "b" => 2]);
+                        $c->unsealedList([1, "a"]);
+                    }',
+            ],
+            'methodParamsWithNoSpaceBeforeTheEllipsis' => [
+                'code' => '<?php
+                    interface I1 {}
+
+                    /**
+                     * @method void byRef(I1 &$x)
+                     * @method void variadic(I1...$x)
+                     * @method void spacedVariadic(I1 ...$x)
+                     */
+                    final class C {
+                        public function __call(string $name, array $args) {
+                            return null;
+                        }
+                    }
+
+                    function f(C $c, I1 $i): void {
+                        $c->byRef($i);
+                        $c->variadic($i, $i, $i);
+                        $c->spacedVariadic($i, $i);
+                    }',
+            ],
+            'methodParamWithAUnionType' => [
+                'code' => '<?php
+                    /** @method void handle(int|string $value) */
+                    final class A {
+                        public function __call(string $n, array $a): mixed {
+                            return null;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'staticInTheParamsOfAStaticMethodTagOrOfAMixinMethodTag' => [
                 'code' => '<?php
                     /**
@@ -2796,6 +2861,24 @@ final class MagicMethodAnnotationTest extends TestCase
     public static function providerInvalidCodeParse(): iterable
     {
         return [
+            'methodParamWithTheByReferenceMarkerIsPassedByReference' => [
+                'code' => '<?php
+                    interface I1 {}
+
+                    /**
+                     * @method void byRef(I1 &$x)
+                     */
+                    final class C {
+                        public function __call(string $name, array $args) {
+                            return null;
+                        }
+                    }
+
+                    function f(C $c): void {
+                        $c->byRef(new class implements I1 {});
+                    }',
+                'error_message' => 'InvalidPassByReference',
+            ],
             'staticInTheParamsOfAMethodTagRejectsAnotherClass' => [
                 'code' => '<?php
                     /**
@@ -3484,6 +3567,66 @@ final class MagicMethodAnnotationTest extends TestCase
                 'code' => '<?php
                     /**
                      * @method void alloc(string & $result)
+                     */
+                    class Foo {}',
+                'error_message' => 'InvalidDocblock',
+            ],
+            'methodParamFollowedByAnotherType' => [
+                'code' => '<?php
+                    /**
+                     * @method void handle(int $value|string)
+                     */
+                    final class A {
+                        public function __call(string $n, array $a): mixed {
+                            return null;
+                        }
+                    }',
+                'error_message' => 'InvalidDocblock',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'methodParamOfTypeThis' => [
+                'code' => '<?php
+                    /**
+                     * @method void accept($this $value)
+                     */
+                    final class A {
+                        public function __call(string $n, array $a): mixed {
+                            return null;
+                        }
+                    }',
+                'error_message' => 'InvalidDocblock',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'methodParamWithAnEllipsisInAnUnclosedGeneric' => [
+                'code' => '<?php
+                    /**
+                     * @method void m(array<int...$x>)
+                     */
+                    class Foo {}',
+                'error_message' => 'InvalidDocblock',
+            ],
+            'methodParamWithAnEllipsisInAnUnclosedShape' => [
+                'code' => '<?php
+                    /**
+                     * @method void m(array{a: int...$x})
+                     */
+                    class Foo {}',
+                'error_message' => 'InvalidDocblock',
+            ],
+            'methodParamWithAByReferenceMarkerInAnUnclosedGeneric' => [
+                'code' => '<?php
+                    /**
+                     * @method void m(array<int &$x>)
+                     */
+                    class Foo {}',
+                'error_message' => 'InvalidDocblock',
+            ],
+            'methodParamWithAByReferenceMarkerInAnUnclosedShape' => [
+                'code' => '<?php
+                    /**
+                     * @method void m(array{a: int &$x})
                      */
                     class Foo {}',
                 'error_message' => 'InvalidDocblock',
