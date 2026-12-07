@@ -639,7 +639,9 @@ abstract class CallAnalyzer
 
         // the closures among the arguments take the parameter types the method's own templates are inferred to from
         // the arguments before them, as for functions (a constructor binds the templates of its class instead);
-        // checkArgumentsMatch() then binds the templates as before, from bounds of its own
+        // checkArgumentsMatch() then binds the templates as before. A bound in templates of the caller is left to it:
+        // checkArgumentsMatch() reads the templates of the receiver's class in it as the receiver's (a `TOwner` of a
+        // trait method given to a method of the class using the trait)
         $template_types_before_args = $template_result->template_types;
         $lower_bounds_before_args = $template_result->lower_bounds;
         $added_template_ids = [];
@@ -669,6 +671,16 @@ abstract class CallAnalyzer
             if (isset($lower_bounds_before_args[$template_name][$defining_id])) {
                 $template_result->lower_bounds[$template_name][$defining_id]
                     = $lower_bounds_before_args[$template_name][$defining_id];
+                continue;
+            }
+
+            $bounds = array_values(array_filter(
+                $template_result->lower_bounds[$template_name][$defining_id] ?? [],
+                static fn(TemplateBound $bound): bool => $bound->type->getTemplateTypes() === [],
+            ));
+
+            if ($bounds !== []) {
+                $template_result->lower_bounds[$template_name][$defining_id] = $bounds;
                 continue;
             }
 

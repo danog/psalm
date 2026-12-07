@@ -53,6 +53,30 @@ final class FunctionTemplateTest extends TestCase
     public static function providerValidCodeParse(): iterable
     {
         return [
+            'methodTemplateInferredFromATypedPropertyBeforeAClosure' => [
+                'code' => '<?php
+                    /** @psalm-type Row = array{name?: string} */
+                    final class Import {
+                        /** @var array<array-key, Row> */
+                        private array $rows = [];
+
+                        public function run(): void {
+                            Chunks::each($this->rows, /** @param array<array-key, Row> $chunk */ function (array $chunk): void {
+                                echo count($chunk);
+                            });
+                        }
+                    }
+
+                    final class Chunks {
+                        /**
+                         * @template TKey
+                         * @template TValue
+                         * @param iterable<TKey, TValue> $items
+                         * @param callable(list<TValue>): void $callback
+                         */
+                        public static function each(iterable $items, callable $callback): void {}
+                    }',
+            ],
             'methodTemplateInferredFromTheArgumentsBeforeAClosure' => [
                 'code' => '<?php
                     final class Chunker {
