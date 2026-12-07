@@ -637,14 +637,33 @@ abstract class CallAnalyzer
             $method_params = $method_storage->params ?? $overload->params;
         }
 
-        if (ArgumentsAnalyzer::analyze(
+        // the closures among the arguments take the parameter types the method's own templates are inferred to from
+        // the arguments before them, as for functions; checkArgumentsMatch() then binds the templates as before
+        // (a constructor binds the templates of its class instead)
+        $template_types_before_args = $template_result->template_types;
+        $own_template_types = $method_name === '__construct' ? [] : ($method_storage->template_types ?? []);
+        foreach ($own_template_types as $template_name => $template_map) {
+            foreach ($template_map as $defining_id => $template_type) {
+                if (str_starts_with($defining_id, 'fn-')
+                    && !isset($template_result->template_types[$template_name][$defining_id])
+                ) {
+                    $template_result->template_types[$template_name][$defining_id] = $template_type;
+                }
+            }
+        }
+
+        $analyzed = ArgumentsAnalyzer::analyze(
             $statements_analyzer,
             $args,
             $method_params,
             (string) $method_id,
             $context,
             $template_result,
-        ) === false) {
+        );
+
+        $template_result->template_types = $template_types_before_args;
+
+        if ($analyzed === false) {
             return false;
         }
 

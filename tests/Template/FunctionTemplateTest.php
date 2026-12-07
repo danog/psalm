@@ -53,6 +53,38 @@ final class FunctionTemplateTest extends TestCase
     public static function providerValidCodeParse(): iterable
     {
         return [
+            'methodTemplateInferredFromTheArgumentsBeforeAClosure' => [
+                'code' => '<?php
+                    final class Chunker {
+                        /**
+                         * @template T
+                         * @param list<T> $items
+                         * @param callable(list<T>): void $callback
+                         */
+                        public static function staticChunks(array $items, callable $callback): void {
+                            $callback($items);
+                        }
+
+                        /**
+                         * @template T
+                         * @param list<T> $items
+                         * @param callable(list<T>): void $callback
+                         */
+                        public function chunks(array $items, callable $callback): void {
+                            $callback($items);
+                        }
+                    }
+
+                    /** @param list<stdClass> $objects */
+                    function takeObjects(array $objects): void {}
+
+                    Chunker::staticChunks([new stdClass], function (array $chunk): void {
+                        takeObjects($chunk);
+                    });
+                    (new Chunker())->chunks([new stdClass], function (array $chunk): void {
+                        takeObjects($chunk);
+                    });',
+            ],
             'concatenatingATemplateBoundByStringable' => [
                 'code' => '<?php
                     /**
