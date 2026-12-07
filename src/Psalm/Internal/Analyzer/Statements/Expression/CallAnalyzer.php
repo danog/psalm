@@ -638,9 +638,11 @@ abstract class CallAnalyzer
         }
 
         // the closures among the arguments take the parameter types the method's own templates are inferred to from
-        // the arguments before them, as for functions; checkArgumentsMatch() then binds the templates as before
-        // (a constructor binds the templates of its class instead)
+        // the arguments before them, as for functions (a constructor binds the templates of its class instead);
+        // checkArgumentsMatch() then binds the templates as before, from bounds of its own
         $template_types_before_args = $template_result->template_types;
+        $lower_bounds_before_args = $template_result->lower_bounds;
+        $added_template_ids = [];
         $own_template_types = $method_name === '__construct' ? [] : ($method_storage->template_types ?? []);
         foreach ($own_template_types as $template_name => $template_map) {
             foreach ($template_map as $defining_id => $template_type) {
@@ -648,6 +650,7 @@ abstract class CallAnalyzer
                     && !isset($template_result->template_types[$template_name][$defining_id])
                 ) {
                     $template_result->template_types[$template_name][$defining_id] = $template_type;
+                    $added_template_ids[] = [$template_name, $defining_id];
                 }
             }
         }
@@ -662,6 +665,19 @@ abstract class CallAnalyzer
         );
 
         $template_result->template_types = $template_types_before_args;
+        foreach ($added_template_ids as [$template_name, $defining_id]) {
+            if (isset($lower_bounds_before_args[$template_name][$defining_id])) {
+                $template_result->lower_bounds[$template_name][$defining_id]
+                    = $lower_bounds_before_args[$template_name][$defining_id];
+                continue;
+            }
+
+            unset($template_result->lower_bounds[$template_name][$defining_id]);
+
+            if (($template_result->lower_bounds[$template_name] ?? null) === []) {
+                unset($template_result->lower_bounds[$template_name]);
+            }
+        }
 
         if ($analyzed === false) {
             return false;
