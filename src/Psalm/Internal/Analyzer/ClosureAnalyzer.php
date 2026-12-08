@@ -13,6 +13,7 @@ use Psalm\Internal\Analyzer\Statements\Expression\AssignmentAnalyzer;
 use Psalm\Internal\Codebase\CodeUseGraph;
 use Psalm\Internal\DataFlow\DataFlowNode;
 use Psalm\Internal\PhpVisitor\ShortClosureVisitor;
+use Psalm\Internal\Type\CallableTemplates;
 use Psalm\Internal\TypeVisitor\CapturedValueVisitor;
 use Psalm\Issue\DuplicateParam;
 use Psalm\Issue\ImpureByReferenceAssignment;
@@ -342,11 +343,21 @@ final class ClosureAnalyzer extends FunctionLikeAnalyzer
                             ->setParentNodes($written_type->parent_nodes);
                     }
 
-                    $context->vars_in_scope[$var_id] = Type::combineUnionTypes(
+                    $new_type = Type::combineUnionTypes(
                         $context->vars_in_scope[$var_id],
                         $written_type,
                         $codebase,
                     );
+
+                    // what depends on its value (`$a[$k]`, `strlen($k)`) is stale once the closure wrote it
+                    $context->removeDescendents(
+                        $var_id,
+                        $context->vars_in_scope[$var_id],
+                        $new_type,
+                        $statements_analyzer,
+                    );
+
+                    $context->vars_in_scope[$var_id] = $new_type;
                 }
             }
         }
@@ -746,7 +757,11 @@ final class ClosureAnalyzer extends FunctionLikeAnalyzer
             $code_use_graph->leaveEscapingCode();
         }
 
+        $storage = $closure_analyzer->getFunctionLikeStorage($statements_analyzer);
+
         foreach ($byref_vars as $key => $value) {
+            $value = CallableTemplates::atOwnBounds($codebase, $value, $storage);
+
             // the variable is shared with the closure, but is still this scope's own unless it
             // was a reference already
             $context->vars_in_scope[$key] = $value->setByRef($was_by_ref[$key] ?? false);
