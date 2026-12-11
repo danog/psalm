@@ -8,6 +8,7 @@ use AssertionError;
 use Psalm\CodeLocation;
 use Psalm\Codebase;
 use Psalm\Config;
+use Psalm\Internal\Analyzer\ClassLikeAnalyzer;
 use Psalm\Internal\Analyzer\MethodAnalyzer;
 use Psalm\Internal\Codebase\ClassConstantByWildcardResolver;
 use Psalm\Internal\Codebase\InternalCallMapHandler;
@@ -1121,6 +1122,30 @@ final class SimpleAssertionReconciler extends Reconciler
     }
 
     /**
+     * Whether an existing method can be called from any scope; a private or protected one only from some
+     *
+     * @internal
+     * @psalm-capabilities read-props
+     */
+    public static function isMethodPublic(Codebase $codebase, string $fq_class_name, string $method_name): bool
+    {
+        $method_id = new MethodIdentifier($fq_class_name, strtolower($method_name));
+        $declaring_method_id = $codebase->methods->getDeclaringMethodId($method_id);
+        $appearing_method_id = $codebase->methods->getAppearingMethodId($method_id);
+
+        if ($declaring_method_id === null || $appearing_method_id === null) {
+            return true;
+        }
+
+        $declaring_storage = $codebase->classlike_storage_provider->get($declaring_method_id->fq_class_name);
+        $appearing_storage = $codebase->classlike_storage_provider->get($appearing_method_id->fq_class_name);
+        $visibility = $appearing_storage->trait_visibility_map[$appearing_method_id->method_name]
+            ?? ($declaring_storage->methods[$declaring_method_id->method_name]->visibility ?? null);
+
+        return $visibility === null || $visibility === ClassLikeAnalyzer::VISIBILITY_PUBLIC;
+    }
+
+    /**
      * @param   string[]  $suppressed_issues
      * @param Reconciler::RECONCILIATION_* $failed_reconciliation
      */
@@ -1179,7 +1204,9 @@ final class SimpleAssertionReconciler extends Reconciler
                     }
 
                     $type = $type->setIntersectionTypes($extra_types);
-                } elseif (!self::isMethodAvailable($codebase, $type->value, $method_name)) {
+                } elseif (!self::isMethodAvailable($codebase, $type->value, $method_name)
+                    || ($assertion->callable && !self::isMethodPublic($codebase, $type->value, $method_name))
+                ) {
                     $redundant = false;
                 }
                 $object_types[] = $type;
@@ -1191,6 +1218,36 @@ final class SimpleAssertionReconciler extends Reconciler
                     $redundant = false;
                 }
                 $object_types[] = $type;
+            } elseif ($type instanceof TCallableObject) {
+                // an object that is callable stays callable
+                $extra_types = $type->extra_types;
+                $match_found = false;
+
+                foreach ($type->extra_types as $k => $extra_type) {
+                    if ($extra_type instanceof TObjectWithProperties) {
+                        $match_found = true;
+
+                        if (!isset($extra_type->methods[strtolower($method_name)])) {
+                            unset($extra_types[$k]);
+                            $extra_type = $extra_type->setMethods(array_merge($extra_type->methods, [
+                                strtolower($method_name) => 'object::' . $method_name,
+                            ]));
+                            $extra_types[$extra_type->getKey()] = $extra_type;
+                            $redundant = false;
+                        }
+                    }
+                }
+
+                if (!$match_found) {
+                    $extra_type = new TObjectWithProperties(
+                        [],
+                        [strtolower($method_name) => 'object::' . $method_name],
+                    );
+                    $extra_types[$extra_type->getKey()] = $extra_type;
+                    $redundant = false;
+                }
+
+                $object_types[] = $type->setIntersectionTypes($extra_types);
             } elseif ($type instanceof TObject || $type instanceof TMixed) {
                 $object_types[] = new TObjectWithProperties(
                     [],

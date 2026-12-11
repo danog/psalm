@@ -227,6 +227,16 @@ final class ReturnTypeAnalyzer
             $return_type = $function_like_storage->signature_return_type;
         }
 
+        // a value the docblock accepts as mixed still has to be what PHP enforces
+        if ($return_type
+            && $return_type->hasUnconstrainedMixed()
+            && $function_like_storage
+            && $function_like_storage->signature_return_type
+        ) {
+            $return_type = $function_like_storage->signature_return_type;
+            $localized_return_type = null;
+        }
+
         if (!$function->getStmts() &&
             (
                 $function instanceof ClassMethod &&
@@ -570,6 +580,9 @@ final class ReturnTypeAnalyzer
             $parent_class = $classlike_storage->parent_class;
         }
 
+        $final = ($function_like_storage instanceof MethodStorage && $function_like_storage->final)
+            || ($classlike_storage && $classlike_storage->final);
+
         // passing it through fleshOutTypes eradicates errant $ vars
         $declared_return_type = TypeExpander::expandUnion(
             $codebase,
@@ -579,9 +592,27 @@ final class ReturnTypeAnalyzer
             $parent_class,
             true,
             true,
-            ($function_like_storage instanceof MethodStorage && $function_like_storage->final)
-                || ($classlike_storage && $classlike_storage->final),
+            $final,
         );
+
+        // a conditional return type with a mixed branch
+        if ($declared_return_type->hasUnconstrainedMixed()
+            && $function_like_storage
+            && $function_like_storage->signature_return_type
+            && !$function_like_storage->signature_return_type->hasUnconstrainedMixed()
+        ) {
+            $declared_return_type = TypeExpander::expandUnion(
+                $codebase,
+                $function_like_storage->signature_return_type,
+                $self_fq_class_name,
+                $static_fq_class_name,
+                $parent_class,
+                true,
+                true,
+                $final,
+            );
+            $localized_return_type = null;
+        }
 
         // a template of the trait in the declared type would turn the nullable check off
         $nullable_declared_return_type = $localized_return_type === null
@@ -594,8 +625,7 @@ final class ReturnTypeAnalyzer
                 $parent_class,
                 true,
                 true,
-                ($function_like_storage instanceof MethodStorage && $function_like_storage->final)
-                    || ($classlike_storage && $classlike_storage->final),
+                $final,
             );
 
         if ((!$inferred_return_type_parts
@@ -886,6 +916,11 @@ final class ReturnTypeAnalyzer
                         || $function instanceof Closure
                         || $function instanceof ArrowFunction
                         || $function->isPrivate()
+                    ) {
+                        $check_for_less_specific_type = true;
+                    } elseif ($function_like_storage instanceof MethodStorage
+                        && $compatible_method_ids === []
+                        && self::cannotBeOverridden($codebase, $function, $function_like_storage)
                     ) {
                         $check_for_less_specific_type = true;
                     } elseif ($source instanceof StatementsAnalyzer) {
@@ -1317,7 +1352,10 @@ final class ReturnTypeAnalyzer
             false,
             false,
             $union_comparison_result,
-        ) || $union_comparison_result->type_coerced_from_mixed;
+        ) || ($union_comparison_result->type_coerced_from_mixed
+            // a function that may not return a value can't return a mixed one
+            && !$signature_type->isVoid()
+            && !$signature_type->isNever());
     }
 
     /**
@@ -1477,5 +1515,25 @@ final class ReturnTypeAnalyzer
         }
 
         return null;
+    }
+
+    /**
+     * A method no other can override, as private ones: final, or of a final class (enums included), and not declared
+     * in a trait, whose methods each class using it may override. A class `@final` only in its docblock may still be
+     * extended.
+     */
+    private static function cannotBeOverridden(
+        Codebase $codebase,
+        ClassMethod $function,
+        MethodStorage $method_storage,
+    ): bool {
+        if ($method_storage->defining_fqcln === null) {
+            return false;
+        }
+
+        $class_storage = $codebase->classlike_storage_provider->get($method_storage->defining_fqcln);
+
+        return !$class_storage->is_trait
+            && ($function->isFinal() || ($class_storage->final && !$class_storage->final_from_docblock));
     }
 }
