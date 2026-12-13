@@ -160,6 +160,8 @@ final class IfConditionalAnalyzer
 
         $outer_context->inside_conditional = $was_inside_conditional;
 
+        $if_context_follows_cond = $if_context === null;
+
         if (!$if_context) {
             $if_context = clone $outer_context;
         }
@@ -225,6 +227,7 @@ final class IfConditionalAnalyzer
                 ...$outer_context->parent_remove_vars,
                 ...$if_conditional_context->parent_remove_vars,
             ];
+            $if_context->releaseKeysReleasedIn($if_conditional_context);
             $if_context->parent_remove_vars = [
                 ...$if_context->parent_remove_vars,
                 ...$if_conditional_context->parent_remove_vars,
@@ -342,6 +345,7 @@ final class IfConditionalAnalyzer
             $assigned_in_conditional_var_ids,
             $entry_clauses,
             $pre_condition_vars_in_scope,
+            $if_context_follows_cond,
         );
     }
 
@@ -469,7 +473,9 @@ final class IfConditionalAnalyzer
         $negated_referenced_var_ids = [];
 
         $if_scope->negated_types = Algebra::getTruthsFromFormula(
-            $if_scope->addNegatedClauses($context->clauses),
+            $if_scope->addNegatedClauses(
+                $context->getClausesForNextOperand($pre_cond_clauses, $pre_cond_remove_vars),
+            ),
             $cond_object_id,
             $negated_referenced_var_ids,
             $if_scope->active_negated_types,

@@ -16,6 +16,7 @@ use Psalm\Internal\Analyzer\FunctionLikeAnalyzer;
 use Psalm\Internal\Analyzer\InheritedMethodTaints;
 use Psalm\Internal\Analyzer\MethodAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Block\ForeachAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\ArrayAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\CallAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\CastAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\ExpressionIdentifier;
@@ -26,6 +27,7 @@ use Psalm\Internal\Analyzer\StatementsAnalyzer;
 use Psalm\Internal\Codebase\CliOutput;
 use Psalm\Internal\Codebase\ConstantTypeResolver;
 use Psalm\Internal\Codebase\PhpDeprecations;
+use Psalm\Internal\Codebase\ShellCommandTaints;
 use Psalm\Internal\Codebase\TaintFlowGraph;
 use Psalm\Internal\DataFlow\DataFlowNode;
 use Psalm\Internal\MethodIdentifier;
@@ -57,8 +59,10 @@ use Psalm\Storage\FunctionLikeParameter;
 use Psalm\Storage\FunctionLikeStorage;
 use Psalm\Type;
 use Psalm\Type\Atomic;
+use Psalm\Type\Atomic\Scalar;
 use Psalm\Type\Atomic\TArray;
 use Psalm\Type\Atomic\TArrayKey;
+use Psalm\Type\Atomic\TBool;
 use Psalm\Type\Atomic\TCallable;
 use Psalm\Type\Atomic\TCallableString;
 use Psalm\Type\Atomic\TClassString;
@@ -70,7 +74,9 @@ use Psalm\Type\Atomic\TKeyedArray;
 use Psalm\Type\Atomic\TLiteralString;
 use Psalm\Type\Atomic\TMixed;
 use Psalm\Type\Atomic\TNamedObject;
+use Psalm\Type\Atomic\TNull;
 use Psalm\Type\Atomic\TNumericString;
+use Psalm\Type\Atomic\TObject;
 use Psalm\Type\Atomic\TObjectWithProperties;
 use Psalm\Type\Atomic\TScalar;
 use Psalm\Type\Atomic\TString;
@@ -367,7 +373,11 @@ final class ArgumentAnalyzer
             return $arg->name === null;
         }
 
-        foreach ($arg_value_type?->getAtomicTypes() ?? [] as $atomic_type) {
+        if (!$arg_value_type) {
+            return false;
+        }
+
+        foreach (ArrayAnalyzer::getUnpackedType($codebase, $arg_value_type)->getAtomicTypes() as $atomic_type) {
             if ($atomic_type instanceof TKeyedArray
                 && ($atomic_type->is_list || !$atomic_type->fallback_params)
             ) {
@@ -495,6 +505,10 @@ final class ArgumentAnalyzer
             $class_generic_params,
             $template_result,
         );
+
+        if ($arg->unpack) {
+            $arg_value_type = ArrayAnalyzer::getUnpackedType($codebase, $arg_value_type);
+        }
 
         if ($template_result && $template_result->template_types) {
             $arg_type_param = $arg_value_type;
@@ -794,19 +808,7 @@ final class ArgumentAnalyzer
 
         $codebase = $statements_analyzer->getCodebase();
 
-        // a template param is as iterable as its bound
-        $unpacked_atomic_types = $arg_value_type->getAtomicTypes();
-
-        while ($unpacked_atomic_type = array_shift($unpacked_atomic_types)) {
-            if ($unpacked_atomic_type instanceof TTemplateParam) {
-                $unpacked_atomic_types = [
-                    ...$unpacked_atomic_types,
-                    ...$unpacked_atomic_type->as->getAtomicTypes(),
-                ];
-
-                continue;
-            }
-
+        foreach ($arg_value_type->getAtomicTypes() as $unpacked_atomic_type) {
             if (!$unpacked_atomic_type instanceof TClassStringMap
                 && !$unpacked_atomic_type instanceof TMixed
                 && !$unpacked_atomic_type->isIterable($codebase)
@@ -1167,9 +1169,10 @@ final class ArgumentAnalyzer
 
     /**
      * A sealed shape with integer keys that is not a list passes its values in the order of the shape, whatever the
-     * keys are, as the list of them. A shape with an optional item is left as it is.
+     * keys are, as the list of them. Optional items after the required ones are taken to be left out from the end, as
+     * those of a list are; one before a required item leaves its position to the items after it.
      *
-     * @psalm-pure
+     * @psalm-capabilities read-props|write-this-props
      */
     private static function getPositionalShape(
         TKeyedArray|TArray|TClassStringMap $array,
@@ -1178,12 +1181,47 @@ final class ArgumentAnalyzer
             || $array->is_list
             || $array->fallback_params
             || !array_all(array_keys($array->properties), static fn(int|string $key): bool => is_int($key))
-            || !array_all($array->properties, static fn(Union $property): bool => !$property->possibly_undefined)
         ) {
             return $array;
         }
 
-        return TKeyedArray::make(array_values($array->properties), null, null, true);
+        $properties = array_values($array->properties);
+        $required_count = 0;
+        $optional_before_required = false;
+
+        foreach ($properties as $offset => $property) {
+            if (!$property->possibly_undefined) {
+                $optional_before_required = $optional_before_required || $offset > $required_count;
+                $required_count++;
+            }
+        }
+
+        if (!$optional_before_required) {
+            return TKeyedArray::make($properties, null, null, true);
+        }
+
+        $positional_properties = $properties;
+
+        foreach ($properties as $position => $positional_property) {
+            $required_before = 0;
+
+            // an item after the position is at it when enough of the optional items before the item are left out
+            foreach ($properties as $offset => $property) {
+                if ($offset > $position && $required_before <= $position) {
+                    $positional_property = Type::combineUnionTypes($positional_property, $property);
+                }
+
+                if (!$property->possibly_undefined) {
+                    $required_before++;
+                }
+            }
+
+            $positional_properties[$position] = $positional_property->setPossiblyUndefined(
+                $position >= $required_count,
+            );
+        }
+
+        return TKeyedArray::make($positional_properties, null, null, true);
     }
 
     /**
@@ -1650,7 +1688,6 @@ final class ArgumentAnalyzer
                     }
 
                     $parts = explode('::', $input_type_part->value);
-                    /** @psalm-suppress PossiblyUndefinedIntArrayOffset */
                     $potential_method_id = new MethodIdentifier(
                         $parts[0],
                         strtolower($parts[1]),
@@ -2834,7 +2871,23 @@ final class ArgumentAnalyzer
             $removed_taints,
         );
 
+        $may_be_object = $unpacked_argument_offset !== null || self::mayBeObject($input_type);
+
+        if ($taint_flow_graph && !$in_call_map && self::mayTakeObjectsAndOthers($function_param)) {
+            $taint_flow_graph->addArgument($argument_value_node, $method_node, $may_be_object);
+        }
+
         if ($taint_flow_graph) {
+            ShellCommandTaints::addArgumentSink(
+                $taint_flow_graph,
+                $cased_method_id,
+                $function_param,
+                $input_type,
+                $argument_value_node,
+                $arg_location,
+                $unpacked_argument_offset !== null,
+            );
+
             self::addArgumentArraySinks(
                 $codebase,
                 $taint_flow_graph,
@@ -2872,6 +2925,8 @@ final class ArgumentAnalyzer
                         $added_taints,
                         $removed_taints,
                     );
+                    // the parameter of an override may take more types
+                    $taint_flow_graph->addArgument($argument_value_node, $dispatch_node, $may_be_object);
 
                     continue;
                 }
@@ -3148,6 +3203,39 @@ final class ArgumentAnalyzer
 
         $taint_flow_graph->addNode($variadic_node);
         $taint_flow_graph->addPath($argument_node, $variadic_node, 'arg');
+    }
+
+    /**
+     * Whether a parameter may be given both objects and other values that can be tainted
+     *
+     * @psalm-mutation-free
+     */
+    public static function mayTakeObjectsAndOthers(FunctionLikeParameter $param): bool
+    {
+        return $param->type === null
+            || (!$param->type->holdsNoObject() && array_any(
+                $param->type->getAtomicTypes(),
+                static fn(Atomic $atomic): bool => !$atomic instanceof TNamedObject
+                    && !$atomic instanceof TObject
+                    && !$atomic instanceof TNull
+                    && !$atomic instanceof TBool,
+            ));
+    }
+
+    /**
+     * Whether an argument of type $type may be an object: an array isn't, whatever it holds
+     *
+     * @psalm-pure
+     */
+    public static function mayBeObject(Union $type): bool
+    {
+        return $type->isFromTypeVariable() || array_any(
+            $type->getAtomicTypes(),
+            static fn(Atomic $atomic): bool => !$atomic instanceof Scalar
+                && !$atomic instanceof TNull
+                && !$atomic instanceof TArray
+                && !$atomic instanceof TKeyedArray,
+        );
     }
 
     /**
