@@ -515,6 +515,7 @@ function sodium_memzero(string &$string): void
  * @psalm-taint-sink has_quotes $value
  * @psalm-taint-sink user_secret $value
  * @psalm-taint-sink system_secret $value
+ * @psalm-taint-sink pii $value
  */
 function var_export($value, bool $return = false) {}
 
@@ -533,6 +534,8 @@ function var_export($value, bool $return = false) {}
  * @psalm-taint-sink has_quotes $values
  * @psalm-taint-sink user_secret $values
  * @psalm-taint-sink system_secret $values
+ * @psalm-taint-sink pii $value
+ * @psalm-taint-sink pii $values
  */
 function var_dump($value, ...$values) {}
 
@@ -549,6 +552,8 @@ function var_dump($value, ...$values) {}
  * @psalm-taint-sink has_quotes $values
  * @psalm-taint-sink user_secret $values
  * @psalm-taint-sink system_secret $values
+ * @psalm-taint-sink pii $value
+ * @psalm-taint-sink pii $values
  */
 function debug_zval_dump($value, ...$values): void {}
 
@@ -563,6 +568,7 @@ function debug_zval_dump($value, ...$values): void {}
  * @psalm-taint-sink has_quotes $value
  * @psalm-taint-sink user_secret $value
  * @psalm-taint-sink system_secret $value
+ * @psalm-taint-sink pii $value
  */
 function print_r($value, bool $return = false) {}
 
@@ -2274,3 +2280,25 @@ function class_implements($object_or_class, bool $autoload = true)
 function class_uses($object_or_class, bool $autoload = true)
 {
 }
+
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_BUILD = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_MAJOR = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_MINOR = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_PLATFORM = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_PRODUCTTYPE = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_SP_MAJOR = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_SP_MINOR = 0;
+/** @var int<0, max> */
+const PHP_WINDOWS_VERSION_SUITEMASK = 0;
+const PHP_WINDOWS_NT_DOMAIN_CONTROLLER = 2;
+const PHP_WINDOWS_NT_SERVER = 3;
+const PHP_WINDOWS_NT_WORKSTATION = 1;
+const PHP_WINDOWS_EVENT_CTRL_C = 0;
+const PHP_WINDOWS_EVENT_CTRL_BREAK = 1;
