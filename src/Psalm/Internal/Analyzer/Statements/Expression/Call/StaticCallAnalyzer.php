@@ -134,7 +134,7 @@ final class StaticCallAnalyzer extends CallAnalyzer
                         : null;
 
                     if (!$class_storage || !$class_storage->parent_class) {
-                        return !IssueBuffer::accepts(
+                        return !IssueBuffer::acceptsOrRecords(
                             new ParentNotFound(
                                 'Cannot call method on parent as this class does not extend another',
                                 new CodeLocation($statements_analyzer->getSource(), $stmt),
@@ -159,7 +159,7 @@ final class StaticCallAnalyzer extends CallAnalyzer
                         $fq_class_name = $context->self;
                     }
                 } else {
-                    return !IssueBuffer::accepts(
+                    return !IssueBuffer::acceptsOrRecords(
                         new NonStaticSelfCall(
                             'Cannot use ' . $stmt->class->getFirst() . ' outside class context',
                             new CodeLocation($statements_analyzer->getSource(), $stmt),
@@ -437,6 +437,8 @@ final class StaticCallAnalyzer extends CallAnalyzer
                         $bound_object,
                         $lhs_type_part->defining_class,
                         $lhs_type_part->from_docblock,
+                        $lhs_type_part->is_interface,
+                        $lhs_type_part->is_enum,
                     );
                 } elseif ($lhs_type_part instanceof TTemplateParam) {
                     $expanded[] = $bound_object->addIntersectionType($lhs_type_part);

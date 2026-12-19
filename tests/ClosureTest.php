@@ -2871,6 +2871,210 @@ final class ClosureTest extends TestCase
                         }
                     }',
             ],
+            'closureWithSelfReturnInATrait' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): object {
+                            $f = function (): self { return $this; };
+                            $g = fn(): self => $this;
+                            $f();
+                            return $g();
+                        }
+
+                        public function fresh(): object {
+                            $f = fn(): self => new self();
+                            return $f();
+                        }
+
+                        public function nullable(): ?object {
+                            $f = fn(): ?self => rand(0, 1) ? $this : null;
+                            return $f();
+                        }
+
+                        public static function viaStaticClosure(): object {
+                            $f = static function (): self { return new self(); };
+                            return $f();
+                        }
+                    }
+
+                    final class Sheep {
+                        use Clones;
+                    }
+
+                    class Goat {
+                        use Clones;
+                    }',
+            ],
+            'closureWithStaticReturnInATrait' => [
+                'code' => '<?php
+                    trait Chains {
+                        public function viaClosure(): object {
+                            $f = function (): static { return $this; };
+                            $g = fn(): static => $this;
+                            $f();
+                            return $g();
+                        }
+                    }
+
+                    final class Link {
+                        use Chains;
+                    }
+
+                    class OpenLink {
+                        use Chains;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'closureWithParentReturnInATrait' => [
+                'code' => '<?php
+                    trait Upcasts {
+                        public function viaClosure(): object {
+                            $f = function (): parent { return $this; };
+                            $g = fn(): parent => $this;
+                            $f();
+                            return $g();
+                        }
+                    }
+
+                    class Animal {}
+
+                    final class Dog extends Animal {
+                        use Upcasts;
+                    }',
+            ],
+            'closureWithSelfReturnInATraitGivesTheUsingClassToItsCaller' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): string {
+                            $f = fn(): self => $this;
+                            return $f()->name();
+                        }
+                    }
+
+                    final class Sheep {
+                        use Clones;
+
+                        public function name(): string {
+                            return "Dolly";
+                        }
+                    }',
+            ],
+            'closureWithConditionalDocblockAndSelfReturnInATrait' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): object {
+                            $f =
+                                /** @return ($x is int ? mixed : self) */
+                                fn(int|string $x): self => $this;
+                            return $f("a");
+                        }
+                    }
+
+                    final class Sheep {
+                        use Clones;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'closureWithSelfReturnInATraitOfAnEnum' => [
+                'code' => '<?php
+                    trait Picks {
+                        public function viaClosure(): object {
+                            $f = fn(): self => $this;
+                            $g = fn(): self => self::Hearts;
+                            $f();
+                            return $g();
+                        }
+                    }
+
+                    enum Suit {
+                        use Picks;
+
+                        case Hearts;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.1',
+            ],
+            'docblockClosureParamAndTemplatePreservedAcrossTraitUsers' => [
+                'code' => '<?php
+                    final class Typed {
+                        /** @param Closure(int): int $callback */
+                        public function run(Closure $callback): void {}
+
+                        /** @param Closure<T>(T): T $callback */
+                        public function runGeneric(Closure $callback): void {}
+                    }
+
+                    final class Untyped {
+                        public function run(Closure $callback): void {}
+
+                        /** @param Closure<T>(T): T $callback */
+                        public function runGeneric(Closure $callback): void {}
+                    }
+
+                    trait RunsAnnotatedClosures {
+                        public function go(): void {
+                            $this->runner()->run(
+                                /** @param int $q */
+                                function ($q): int {
+                                    return $q + 1;
+                                },
+                            );
+
+                            $this->runner()->runGeneric(
+                                /**
+                                 * @template T
+                                 * @param T $v
+                                 * @return T
+                                 */
+                                function ($v) {
+                                    return $v;
+                                },
+                            );
+                        }
+                    }
+
+                    final class UsesTyped {
+                        use RunsAnnotatedClosures;
+                        private function runner(): Typed { return new Typed(); }
+                    }
+
+                    final class UsesUntyped {
+                        use RunsAnnotatedClosures;
+                        private function runner(): Untyped { return new Untyped(); }
+                    }',
+            ],
+            'traitConstructorHelperCallDoesNotResetInFlightClosureParamType' => [
+                'code' => '<?php
+                    trait InitializesWithClosure {
+                        public int $a;
+
+                        public function __construct() {
+                            $this->run([
+                                "a" => $this->helper(),
+                                "b" => function ($q): void {
+                                    $_ = $q + 1;
+                                },
+                            ]);
+                        }
+
+                        /** @param array{a: int, b: Closure(int): void} $args */
+                        private function run(array $args): void {}
+
+                        private function helper(): int {
+                            $this->a = 1;
+                            return 1;
+                        }
+                    }
+
+                    final class UsesInitializesWithClosure {
+                        use InitializesWithClosure;
+                    }',
+            ],
             'byRefUseVarUnsetInClosure' => [
                 'code' => '<?php
                     function reserve(): Closure {
@@ -6268,6 +6472,250 @@ final class ClosureTest extends TestCase
                         }
                     }',
                 'error_message' => 'expects Closure[impure](Taker):void, but Closure[pure](Giver):void provided',
+            ],
+            'closureWithSelfReturnInATraitRejectsAnotherClass' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): object {
+                            $f = fn(): self => new stdClass();
+                            return $f();
+                        }
+                    }
+
+                    final class Sheep {
+                        use Clones;
+                    }',
+                'error_message' => 'InvalidReturnStatement - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:48'
+                    . ' - The inferred type \'stdClass\' does not match the declared return type \'Sheep',
+            ],
+            'closureWithSelfReturnInATraitRejectsTheParentOfTheUsingClass' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): object {
+                            $f = function (): self { return new Animal(); };
+                            return $f();
+                        }
+                    }
+
+                    class Animal {}
+
+                    final class Sheep extends Animal {
+                        use Clones;
+                    }',
+                'error_message' => 'LessSpecificReturnStatement - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:61'
+                    . ' - The type \'Animal\' is more general than the declared return type \'Sheep',
+            ],
+            'closureWithConditionalDocblockAndSelfReturnInATraitRejectsAnotherClass' => [
+                'code' => '<?php
+                    trait Clones {
+                        public function viaClosure(): object {
+                            $f =
+                                /** @return ($x is int ? mixed : self) */
+                                function (int|string $x): self { return new stdClass(); };
+                            return $f("a");
+                        }
+                    }
+
+                    final class Sheep {
+                        use Clones;
+                    }',
+                'error_message' => 'InvalidReturnStatement - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:73'
+                    . ' - The inferred type \'stdClass\' does not match the declared return type \'Sheep',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'inferredClosureParamTypeInArrayDoesNotLeakAcrossTraitUsers' => [
+                'code' => '<?php
+                    final class Typed {
+                        /** @param array{x?: Closure(int): mixed} $callbacks */
+                        public function run(array $callbacks): void {}
+                    }
+
+                    final class Untyped {
+                        /** @param array<string, Closure> $callbacks */
+                        public function run(array $callbacks): void {}
+                    }
+
+                    trait RunsCallbacks {
+                        public function go(): void {
+                            $this->runner()->run(["x" => function ($q): void {
+                                $_ = $q;
+                            }]);
+                        }
+                    }
+
+                    final class UsesTyped {
+                        use RunsCallbacks;
+                        private function runner(): Typed { return new Typed(); }
+                    }
+
+                    final class UsesUntyped {
+                        use RunsCallbacks;
+                        private function runner(): Untyped { return new Untyped(); }
+                    }',
+                'error_message' => 'MissingClosureParamType',
+            ],
+            'inferredClosureParamTypeDoesNotLeakAcrossTraitUsersDirect' => [
+                'code' => '<?php
+                    final class Typed {
+                        /** @param Closure(int): mixed $callback */
+                        public function run(Closure $callback): void {}
+                    }
+
+                    final class Untyped {
+                        public function run(Closure $callback): void {}
+                    }
+
+                    trait RunsCallbacks {
+                        public function go(): void {
+                            $this->runner()->run(function ($q): void {
+                                $_ = $q;
+                            });
+                        }
+                    }
+
+                    final class UsesTyped {
+                        use RunsCallbacks;
+                        private function runner(): Typed { return new Typed(); }
+                    }
+
+                    final class UsesUntyped {
+                        use RunsCallbacks;
+                        private function runner(): Untyped { return new Untyped(); }
+                    }',
+                'error_message' => 'MissingClosureParamType',
+            ],
+            'inferredClosureParamTypeDoesNotLeakAcrossTraitUsersToMixed' => [
+                'code' => '<?php
+                    final class Typed {
+                        /** @param Closure(int): mixed $callback */
+                        public function run(Closure $callback): void {}
+                    }
+
+                    final class AcceptsMixed {
+                        /** @param mixed $callback */
+                        public function run($callback): void {}
+                    }
+
+                    trait RunsCallbacks {
+                        public function go(): void {
+                            $this->runner()->run(function ($q): void {
+                                $_ = $q;
+                            });
+                        }
+                    }
+
+                    final class UsesTyped {
+                        use RunsCallbacks;
+                        private function runner(): Typed { return new Typed(); }
+                    }
+
+                    final class UsesMixed {
+                        use RunsCallbacks;
+                        private function runner(): AcceptsMixed { return new AcceptsMixed(); }
+                    }',
+                'error_message' => 'MissingClosureParamType',
+            ],
+            'narrowedClosureParamTypeDoesNotLeakAcrossTraitUsers' => [
+                'code' => '<?php
+                    class Base {}
+                    final class Sub extends Base {
+                        public function onlyOnSub(): void {}
+                    }
+
+                    final class NarrowRunner {
+                        /** @param Closure(Sub): void $callback */
+                        public function run(Closure $callback): void {}
+                    }
+
+                    final class UntypedRunner {
+                        public function run(Closure $callback): void {}
+                    }
+
+                    trait RunsCallbacks {
+                        public function go(): void {
+                            $this->runner()->run(function (Base $q): void {
+                                $q->onlyOnSub();
+                            });
+                        }
+                    }
+
+                    final class UsesNarrow {
+                        use RunsCallbacks;
+                        private function runner(): NarrowRunner { return new NarrowRunner(); }
+                    }
+
+                    final class UsesUntyped {
+                        use RunsCallbacks;
+                        private function runner(): UntypedRunner { return new UntypedRunner(); }
+                    }',
+                'error_message' => 'UndefinedMethod',
+            ],
+            'inferredGenericCallableTemplateDoesNotLeakAcrossTraitUsers' => [
+                'code' => '<?php
+                    final class GenericRunner {
+                        /** @param Closure<T>(T): T $callback */
+                        public function run(Closure $callback): void {}
+                    }
+
+                    final class MixedRunner {
+                        /** @psalm-suppress MissingParamType */
+                        public function run($callback): void {}
+                    }
+
+                    trait RunsCallbacks {
+                        public function go(): void {
+                            $this->runner()->run(function ($q) {
+                                return $q;
+                            });
+                        }
+                    }
+
+                    final class UsesGeneric {
+                        use RunsCallbacks;
+                        private function runner(): GenericRunner { return new GenericRunner(); }
+                    }
+
+                    final class UsesMixed {
+                        use RunsCallbacks;
+                        private function runner(): MixedRunner { return new MixedRunner(); }
+                    }',
+                'error_message' => 'MissingClosureParamType',
+            ],
+            'inferredClosureParamTypeInTraitPropertyHookDoesNotLeakAcrossTraitUsers' => [
+                'code' => '<?php
+                    final class Typed {
+                        /** @param Closure(int): void $callback */
+                        public function run(Closure $callback): void {}
+                    }
+
+                    final class Untyped {
+                        public function run(Closure $callback): void {}
+                    }
+
+                    trait RunsInHook {
+                        public int $prop {
+                            get {
+                                $this->runner()->run(function ($q): void {
+                                    $_ = $q;
+                                });
+                                return 1;
+                            }
+                        }
+                    }
+
+                    final class UsesTyped {
+                        use RunsInHook;
+                        private function runner(): Typed { return new Typed(); }
+                    }
+
+                    final class UsesUntyped {
+                        use RunsInHook;
+                        private function runner(): Untyped { return new Untyped(); }
+                    }',
+                'error_message' => 'MissingClosureParamType',
+                'error_levels' => [],
+                'php_version' => '8.4',
             ],
             'wrongArg' => [
                 'code' => '<?php
