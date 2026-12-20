@@ -27,6 +27,7 @@ use Psalm\Type\Atomic\TCallableObject;
 use Psalm\Type\Atomic\TClassString;
 use Psalm\Type\Atomic\TClosure;
 use Psalm\Type\Atomic\TDependentGetClass;
+use Psalm\Type\Atomic\TFalse;
 use Psalm\Type\Atomic\TGenericObject;
 use Psalm\Type\Atomic\TIndexedAccess;
 use Psalm\Type\Atomic\TIntersection;
@@ -48,6 +49,7 @@ use Psalm\Type\Atomic\TTemplateParam;
 use Psalm\Type\Atomic\TTemplateParamClass;
 use Psalm\Type\Atomic\TTemplatePropertiesOf;
 use Psalm\Type\Atomic\TTemplateValueOf;
+use Psalm\Type\Atomic\TTrue;
 use Psalm\Type\Atomic\TTypeVariable;
 use Psalm\Type\MutableUnion;
 use Psalm\Type\Union;
@@ -366,6 +368,40 @@ final class TemplateStandinTypeReplacer
     }
 
     /**
+     * The input as the atoms of the union match it
+     *
+     * @psalm-external-mutation-free
+     */
+    private static function getInputToMatch(?Union $input_type, Union $union_type, Codebase $codebase): ?Union
+    {
+        if (!$input_type) {
+            return null;
+        }
+
+        // a bare `T` takes the variable of a `Coll<`_0>` a call returned; `Coll<T>`, `class-string<T>` and `T|null`
+        // match what that variable holds
+        if (!($union_type->isSingleAtomic() && $union_type->hasTemplate())) {
+            $input_type = TypeVariableResolver::resolveTopLevel($input_type, $codebase, from_call: true);
+        }
+
+        $atomic_types = $union_type->getAtomicTypes();
+
+        // `bool` is `true|false`: a `false` or `true` atom of the union takes its half, the template the other
+        if ($input_type->hasType('bool')
+            && !isset($atomic_types['bool'])
+            && isset($atomic_types['false']) !== isset($atomic_types['true'])
+        ) {
+            $builder = $input_type->getBuilder();
+            $builder->removeType('bool');
+            $builder->addType(isset($atomic_types['false']) ? new TTrue() : new TFalse());
+
+            return $builder->freeze();
+        }
+
+        return $input_type;
+    }
+
+    /**
      * This replaces template types in unions with standins (normally the template as type)
      *
      * $input_type here is normally the argument passed to a templated function or method.
@@ -395,11 +431,7 @@ final class TemplateStandinTypeReplacer
 
         $original_atomic_types = $union_type->getAtomicTypes();
 
-        // a bare `T` takes the variable of a `Coll<`_0>` a call returned; `Coll<T>`, `class-string<T>` and `T|null`
-        // match what that variable holds
-        if ($input_type && !($union_type->isSingleAtomic() && $union_type->hasTemplate())) {
-            $input_type = TypeVariableResolver::resolveTopLevel($input_type, $codebase, from_call: true);
-        }
+        $input_type = self::getInputToMatch($input_type, $union_type, $codebase);
 
         // input atoms that share a key with a union atom are matched by that atom, so they
         // never become part of the type inferred for the other atoms, e.g. `null` for `T|null`
@@ -2701,6 +2733,43 @@ final class TemplateStandinTypeReplacer
     }
 
     /**
+     * A class-string can't name a type variable: it names the narrowest upper bound of the variable, which its values
+     * never exceed (the class a `class-string<T>` argument of `new` pinned it to)
+     */
+    private static function getClassStringOfTypeVariable(
+        Codebase $codebase,
+        TTypeVariable $type_variable,
+        TTemplateParamClass $kind,
+    ): ?TClassString {
+        $narrowest_upper_bound = null;
+
+        foreach ($type_variable->bounds->upper_bounds ?? [] as $upper_bound) {
+            if ($narrowest_upper_bound === null
+                || UnionTypeComparator::isContainedBy(
+                    $codebase,
+                    $upper_bound->type,
+                    $narrowest_upper_bound,
+                )
+            ) {
+                $narrowest_upper_bound = $upper_bound->type;
+            }
+        }
+
+        $named_object = $narrowest_upper_bound?->isSingleAtomic()
+            ? $narrowest_upper_bound->getSingleAtomic()
+            : null;
+
+        return $named_object instanceof TNamedObject
+            ? new TClassString(
+                $named_object->value,
+                $named_object,
+                is_interface: $kind->is_interface,
+                is_enum: $kind->is_enum,
+            )
+            : null;
+    }
+
+    /**
      * The types of the argument of a class-string parameter. A template bounded by a class-string (the one generated
      * for a parameter used in a conditional return type) is as good as its bound.
      *
@@ -2871,6 +2940,7 @@ final class TemplateStandinTypeReplacer
             }
         } else {
             $atomic_types = self::getClassStringsOfTemplateType(
+                $codebase,
                 $atomic_type,
                 $template_result->template_types[$atomic_type->param_name][$atomic_type->defining_class],
             );
@@ -3076,10 +3146,12 @@ final class TemplateStandinTypeReplacer
      * The class-strings, of the kind of `class-string<T>`, of what `T` stands for
      *
      * @return list<TClassString>
-     * @psalm-pure
      */
-    private static function getClassStringsOfTemplateType(TTemplateParamClass $atomic_type, Union $template_type): array
-    {
+    private static function getClassStringsOfTemplateType(
+        Codebase $codebase,
+        TTemplateParamClass $atomic_type,
+        Union $template_type,
+    ): array {
         $class_strings = [];
 
         foreach ($template_type->getAtomicTypes() as $template_atomic_type) {
@@ -3095,6 +3167,16 @@ final class TemplateStandinTypeReplacer
                     is_interface: $atomic_type->is_interface,
                     is_enum: $atomic_type->is_enum,
                 );
+            } elseif ($template_atomic_type instanceof TTypeVariable) {
+                $type_variable_class_string = self::getClassStringOfTypeVariable(
+                    $codebase,
+                    $template_atomic_type,
+                    $atomic_type,
+                );
+
+                if ($type_variable_class_string) {
+                    $class_strings[] = $type_variable_class_string;
+                }
             } elseif ($template_atomic_type instanceof TTemplateParam) {
                 // bound to a template (`T` on `$this`, the caller's `T` on a `Factory<T>`): the class-string of
                 // that template, as TemplateInferredTypeReplacer gives it

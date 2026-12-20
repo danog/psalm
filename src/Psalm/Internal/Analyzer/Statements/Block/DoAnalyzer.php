@@ -41,7 +41,7 @@ final class DoAnalyzer
         StatementsAnalyzer $statements_analyzer,
         PhpParser\Node\Stmt\Do_ $stmt,
         Context $context,
-    ): ?bool {
+    ): void {
         $vars_possibly_in_scope_before_loop = $context->vars_possibly_in_scope;
         $do_context = clone $context;
         $do_context->break_types[] = 'loop';
@@ -71,7 +71,7 @@ final class DoAnalyzer
         IssueBuffer::startCollectingRaisedIssues();
 
         try {
-            $loop_result = LoopAnalyzer::analyze(
+            LoopAnalyzer::analyze(
                 $statements_analyzer,
                 $stmt->stmts,
                 WhileAnalyzer::getAndExpressions($stmt->cond),
@@ -95,10 +95,6 @@ final class DoAnalyzer
             $loop_issues,
             $loop_raised_issue_keys,
         );
-
-        if ($loop_result === false) {
-            return false;
-        }
 
         // because it's a do {} while, inner loop vars belong to the main context
         if (!$inner_loop_context) {
@@ -237,6 +233,12 @@ final class DoAnalyzer
             $is_only_left_by_break,
         );
 
+        $context->mergeVariableChecks($inner_loop_context);
+
+        if ($loop_scope->jumps_skip_variable_checks) {
+            $context->check_variables = false;
+        }
+
         // nothing after the loop runs if its body, which runs at least once, always returns or throws, or if its
         // condition is always true and nothing leaves it; a goto may leave it either way
         if ((ScopeAnalyzer::getControlActions($stmt->stmts, $statements_analyzer->node_data, []) === [
@@ -253,8 +255,6 @@ final class DoAnalyzer
         if ($context->collect_exceptions) {
             $context->mergeExceptions($inner_loop_context);
         }
-
-        return null;
     }
 
     /**
