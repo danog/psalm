@@ -14,12 +14,14 @@ use Psalm\Exception\CodeException;
 use Psalm\Exception\ConfigException;
 use Psalm\Exception\InvalidClasslikeOverrideException;
 use Psalm\Exception\InvalidMethodOverrideException;
+use Psalm\Internal\Analyzer\IssueData;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
 use Psalm\Internal\CacheMode;
 use Psalm\Internal\IncludeCollector;
 use Psalm\Internal\MethodIdentifier;
 use Psalm\Internal\Provider\ParserCacheProvider;
 use Psalm\Internal\Provider\Providers;
+use Psalm\IssueBuffer;
 use Psalm\Plugin\EventHandler\Event\MethodReturnTypeProviderEvent;
 use Psalm\PluginRegistrationSocket;
 use Psalm\Storage\Capabilities;
@@ -27,6 +29,8 @@ use Psalm\Tests\Internal\Provider\FakeParserCacheProvider;
 use Psalm\Type;
 use Psalm\Type\Union;
 
+use function array_column;
+use function array_map;
 use function array_values;
 use function assert;
 use function dirname;
@@ -2883,6 +2887,128 @@ final class StubTest extends DeferredAnalyzerTestCase
         );
     }
 
+    public function testConstructorOfStubbedClassesThatExtendEachOther(): void
+    {
+        $this->project_analyzer = $this->getProjectAnalyzerWithConfig(
+            TestConfig::loadFromXML(
+                dirname(__DIR__),
+                '<?xml version="1.0"?>
+                <psalm
+                    errorLevel="1"
+                >
+                    <projectFiles>
+                        <directory name="src" />
+                    </projectFiles>
+
+                    <stubs>
+                        <file name="tests/fixtures/stubs/classes_that_extend_each_other.phpstub" />
+                    </stubs>
+                </psalm>',
+            ),
+        );
+        $this->project_analyzer->getConfig()->throw_exception = false;
+
+        $file_path = (string) getcwd() . '/src/somefile.php';
+
+        $this->addFile(
+            $file_path,
+            '<?php
+                namespace App;
+
+                final class MyRequest extends \Vendor\Request {
+                    public string $own;
+
+                    public function __construct() {
+                        parent::__construct();
+                    }
+                }',
+        );
+
+        $this->analyzeFile($file_path, new Context());
+
+        $this->assertSame(
+            ['Property App\MyRequest::$own is not defined in constructor of App\MyRequest or in any methods called'
+                . ' in the constructor'],
+            array_column(IssueBuffer::getIssuesDataForFile($file_path), 'message'),
+        );
+    }
+
+    /**
+     * @param list<string> $expected_issues line and type of each issue
+     */
+    #[DataProvider('providerClassLikesThatExtendEachOtherAndAStub')]
+    public function testClassLikesThatExtendEachOtherAndAStub(string $code, array $expected_issues): void
+    {
+        $this->project_analyzer = $this->getProjectAnalyzerWithConfig(
+            TestConfig::loadFromXML(
+                dirname(__DIR__),
+                '<?xml version="1.0"?>
+                <psalm
+                    errorLevel="1"
+                >
+                    <projectFiles>
+                        <directory name="src" />
+                    </projectFiles>
+
+                    <stubs>
+                        <file name="tests/fixtures/stubs/class_and_interface_without_members.phpstub" />
+                    </stubs>
+                </psalm>',
+            ),
+        );
+        $this->project_analyzer->getConfig()->throw_exception = false;
+
+        $file_path = (string) getcwd() . '/src/somefile.php';
+
+        $this->addFile($file_path, $code);
+
+        $this->analyzeFile($file_path, new Context());
+
+        $this->assertSame($expected_issues, array_map(
+            static fn(IssueData $issue): string => $issue->line_from . ' ' . $issue->type,
+            IssueBuffer::getIssuesDataForFile($file_path),
+        ));
+    }
+
+    /**
+     * @return iterable<string, array{code: string, expected_issues: list<string>}>
+     * @psalm-pure
+     */
+    public static function providerClassLikesThatExtendEachOtherAndAStub(): iterable
+    {
+        return [
+            'classesAndAnInterfaceOfAStub' => [
+                'code' => '<?php
+                    class A extends B {}
+                    class B extends A implements \Vendor\StubbedInterface {}',
+                'expected_issues' => ['2 CircularReference', '3 CircularReference'],
+            ],
+            'interfacesAndAnInterfaceOfAStub' => [
+                'code' => '<?php
+                    interface A extends B {}
+                    interface B extends A, \Vendor\StubbedInterface {}',
+                'expected_issues' => ['2 CircularReference', '3 CircularReference'],
+            ],
+            'classesAndTwoInterfacesOfAStub' => [
+                'code' => '<?php
+                    class A extends B implements \Vendor\StubbedInterface {}
+                    class B extends A implements \Vendor\OtherStubbedInterface {}',
+                'expected_issues' => ['2 CircularReference', '3 CircularReference'],
+            ],
+            'interfacesAndTwoInterfacesOfAStub' => [
+                'code' => '<?php
+                    interface A extends B, \Vendor\StubbedInterface {}
+                    interface B extends A, \Vendor\OtherStubbedInterface {}',
+                'expected_issues' => ['2 CircularReference', '3 CircularReference'],
+            ],
+            'classThatImplementsItselfAndExtendsAClassOfAStub' => [
+                'code' => '<?php
+                    class A extends \Vendor\StubbedClass implements A {}',
+                'expected_issues' => ['2 CircularReference', '2 UndefinedInterface'],
+            ],
+        ];
+    }
+
     public function testStubWithConstructorReportsPropertyNotSetInConstructor(): void
     {
         $this->expectException(CodeException::class);
@@ -3123,6 +3249,295 @@ final class StubTest extends DeferredAnalyzerTestCase
         $this->addFile($file_path, $code);
 
         $this->analyzeFile($file_path, new Context());
+    }
+
+    public function testBodyOfStubbedTraitMethodIsNotAnalyzed(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Consumer {
+                    use \Vendor\Refined;
+                }
+
+                echo (new Consumer())->answer();',
+        );
+    }
+
+    public function testPropertyOfStubbedTraitIsInitializedByItsConstructor(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Person {
+                    use \Vendor\HasName;
+
+                    public function name(): string {
+                        return $this->name;
+                    }
+                }
+
+                echo (new Person())->name();',
+        );
+    }
+
+    public function testOwnPropertyOfClassUsingStubbedTraitConstructorIsNotInitialized(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('somefile.php:7:33 - Property App\\Person::$age is not defined in constructor');
+
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Person {
+                    use \Vendor\HasName;
+
+                    private int $age;
+
+                    public function age(): int {
+                        return $this->age;
+                    }
+                }
+
+                echo (new Person())->age();',
+        );
+    }
+
+    public function testPropertyOfATraitUsedByAStubbedTraitIsInitializedByItsConstructor(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Tag {
+                    use \Vendor\HasLabel;
+
+                    public function label(): string {
+                        return $this->label;
+                    }
+                }
+
+                echo (new Tag())->label();',
+        );
+    }
+
+    public function testPropertyOfStubbedParentIsInitializedByItsConstructor(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Child extends \Vendor\Base {
+                    public function name(): string {
+                        return $this->name;
+                    }
+                }
+
+                echo (new Child())->name();',
+        );
+    }
+
+    public function testPropertyOfATraitUsedByAStubbedParentIsInitializedByItsConstructor(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Tag extends \Vendor\LabelledBase {
+                    public function label(): string {
+                        return $this->label;
+                    }
+                }
+
+                echo (new Tag())->label();',
+        );
+    }
+
+    public function testPropertyOfATraitUsedByAStubbedParentIsInitializedByAParentConstructorCall(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Tag extends \Vendor\LabelledBase {
+                    private int $count;
+
+                    public function __construct() {
+                        parent::__construct();
+                        $this->count = 1;
+                    }
+
+                    public function label(): string {
+                        return $this->label . $this->count;
+                    }
+                }
+
+                echo (new Tag())->label();',
+        );
+    }
+
+    public function testPropertyShadowingAPrivateOneOfStubbedParentIsNotInitialized(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('somefile.php:5:36 - Property App\\Child::$secret is not defined in constructor');
+
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Child extends \Vendor\Base {
+                    private string $secret;
+
+                    public function secret(): string {
+                        return $this->secret;
+                    }
+                }
+
+                echo (new Child())->secret();',
+        );
+    }
+
+    public function testParamOfStubbedTraitConstructorIsNotUnused(): void
+    {
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Item {
+                    use \Vendor\Identified;
+
+                    public function label(): string {
+                        return "item";
+                    }
+                }
+
+                echo (new Item(1))->label();',
+            true,
+        );
+    }
+
+    public function testSignatureOfAbstractStubbedTraitMethodIsChecked(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('MethodSignatureMismatch');
+
+        $this->analyzeUserOfStubbedLibrary(
+            '<?php
+                namespace App;
+
+                final class Item {
+                    use \Vendor\Identified;
+
+                    public function label(): int {
+                        return 1;
+                    }
+                }
+
+                echo (new Item(1))->label();',
+        );
+    }
+
+    private function analyzeUserOfStubbedLibrary(string $code, bool $find_unused_code = false): void
+    {
+        $this->project_analyzer = $this->getProjectAnalyzerWithConfig(
+            TestConfig::loadFromXML(
+                dirname(__DIR__),
+                '<?xml version="1.0"?>
+                <psalm
+                    errorLevel="1"
+                    findUnusedCode="' . ($find_unused_code ? 'true' : 'false') . '"
+                >
+                    <projectFiles>
+                        <directory name="src" />
+                    </projectFiles>
+
+                    <stubs>
+                        <file name="tests/fixtures/stubs/library_with_constructors.phpstub" preloadClasses="true" />
+                    </stubs>
+                </psalm>',
+            ),
+        );
+
+        $codebase = $this->project_analyzer->getCodebase();
+        $codebase->config->visitPreloadedStubFiles($codebase);
+
+        if ($find_unused_code) {
+            $codebase->reportUnusedCode();
+        }
+
+        // stubs only override class-likes declared outside the project directories
+        $this->addFile(
+            (string) getcwd() . '/vendor/library_with_constructors.php',
+            '<?php
+                namespace Vendor;
+
+                trait Refined {
+                    public function answer(): int {
+                        return 42;
+                    }
+                }
+
+                trait HasName {
+                    private string $name;
+
+                    public function __construct() {
+                        $this->name = "x";
+                    }
+                }
+
+                trait Identified {
+                    public function __construct(int $id) {
+                        echo $id;
+                    }
+
+                    abstract public function label(): string;
+                }
+
+                class Base {
+                    protected string $name;
+
+                    private string $secret;
+
+                    public function __construct() {
+                        $this->name = "x";
+                        $this->secret = "y";
+                        echo $this->secret;
+                    }
+                }
+
+                trait Labelled {
+                    protected string $label;
+                }
+
+                trait HasLabel {
+                    use Labelled;
+
+                    public function __construct() {
+                        $this->label = "x";
+                    }
+                }
+
+                class LabelledBase {
+                    use Labelled;
+
+                    public function __construct() {
+                        $this->label = "x";
+                    }
+                }',
+        );
+
+        $file_path = (string) getcwd() . '/src/somefile.php';
+
+        $this->addFile($file_path, $code);
+
+        $this->analyzeFile($file_path, new Context(), !$find_unused_code);
+
+        if ($find_unused_code) {
+            $this->project_analyzer->consolidateAnalyzedData();
+        }
     }
 
     public function testStubOverridingMissingClass(): void
@@ -3562,6 +3977,54 @@ final class StubTest extends DeferredAnalyzerTestCase
                     // the class was populated from the interface before the stub declared its parent
                     (new Named())->run($command);
                 }',
+        );
+    }
+
+    public function testProjectClassImplementingAnAliasOfAStubTakesItsSinks(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('TaintedShell - src/somefile.php:8');
+
+        $this->analyzeWithInterfaceAndTraitStub(
+            '<?php
+                final class LocalRunner implements AliasOfStubRunner {
+                    public function run(string $command): void {}
+                }
+
+                $command = $_GET["command"];
+                if (is_string($command)) {
+                    (new LocalRunner())->run($command);
+                }',
+        );
+    }
+
+    public function testProjectClassExtendingAnAliasOfAStubTakesItsMethods(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('TaintedShell - src/somefile.php:6');
+
+        $this->analyzeWithInterfaceAndTraitStub(
+            '<?php
+                final class Child extends AliasOfStubParent {}
+
+                $command = $_GET["command"];
+                if (is_string($command)) {
+                    (new Child())->exec($command);
+                }',
+        );
+    }
+
+    public function testProjectClassImplementingAnAliasOfAGenericStubBindsItsTemplate(): void
+    {
+        $this->analyzeWithInterfaceAndTraitStub(
+            '<?php
+                /** @implements AliasOfStubBox<int> */
+                final class IntBox implements AliasOfStubBox {
+                    public function get() { return 1; }
+                }
+
+                $value = (new IntBox())->get();
+                /** @psalm-check-type-exact $value = int */;',
         );
     }
 

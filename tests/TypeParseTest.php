@@ -649,6 +649,79 @@ final class TypeParseTest extends TestCase
         $this->assertSame('array{a: int, ...<string, int>}', Type::parseString('array<string, int>&array{a: int}')->getId());
     }
 
+    #[DataProvider('providerIntersectionOfArrays')]
+    public function testIntersectionOfArrays(string $type, string $expected): void
+    {
+        $this->assertSame($expected, Type::parseString($type)->getId());
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     * @psalm-pure
+     */
+    public static function providerIntersectionOfArrays(): iterable
+    {
+        yield 'lists' => ['list<int>&non-empty-list<int>', 'non-empty-list<int>'];
+        yield 'same lists' => ['list<int>&list<int>', 'list<int>'];
+        yield 'lists of different values' => ['list<int|string>&list<int>', 'list<int>'];
+        yield 'list and non-empty array' => ['list<int>&non-empty-array<int>', 'non-empty-list<int>'];
+        yield 'non-empty array and list' => ['non-empty-array<int>&list<int>', 'non-empty-list<int>'];
+        yield 'list and non-empty array of narrower values' => [
+            'list<int|string>&non-empty-array<int>',
+            'non-empty-list<int>',
+        ];
+        yield 'mixed list and non-empty array' => ['list<mixed>&non-empty-array<int>', 'non-empty-list<int>'];
+        yield 'array and list of wider values' => ['array<int>&list<int|string>', 'list<int>'];
+        yield 'list and array of other values' => ['list<int>&array<string>', 'array<never, never>'];
+        yield 'list shapes' => ['list{int, int}&list{0: int, 1: int, 2?: int}', 'list{0: int, 1: int, 2?: int}'];
+        yield 'list and shape of its first item' => ['list<int>&array{0: int}', 'non-empty-list<int>'];
+        yield 'list and shape without its first item' => [
+            'list<int>&array{1: int}',
+            'array{0?: int, 1: int, ...<int<0, max>, int>}',
+        ];
+        yield 'open shape and sealed shape' => [
+            'array{a: int, ...<string, string>}&array{b: int}',
+            'array{a: int, b: int, ...<string, string>}',
+        ];
+        yield 'open shapes' => [
+            'array{a: int, ...<string, int|string>}&array{b: int, ...<array-key, string>}',
+            'array{a: int, b: int, ...<string, string>}',
+        ];
+        yield 'open shapes without a common other key' => [
+            'array{a: int, ...<string, int>}&array{b: int, ...<string, string>}&array{c: int, ...<string, string>}',
+            'array{a: int, b: int, c: int}',
+        ];
+        yield 'open shapes whose other values have no known intersection' => [
+            'array{a: int, ...<string, int>}&array{b: int, ...<string, A::B>}',
+            'array{a: int, b: int, ...<string, int>}',
+        ];
+        yield 'shapes around a generic array' => [
+            'array{a: int}&array<string, int>&array{b: int}',
+            'array{a: int, b: int, ...<string, int>}',
+        ];
+        yield 'shape between generic arrays' => [
+            'array<string, int|string>&array{a: int}&array<array-key, int>',
+            'array{a: int, ...<string, int>}',
+        ];
+        yield 'class-string key' => ['array{A::class: int}&array{b: int}', 'array{A::class: int, b: int}'];
+    }
+
+    public function testIntersectionOfAListAndANonEmptyArrayWithOtherKeys(): void
+    {
+        $this->expectException(TypeParseTreeException::class);
+        $this->expectExceptionMessage('No value has all the types of the intersection');
+        Type::parseString('list<int>&non-empty-array<string, int>');
+    }
+
+    public function testIntersectionOfObjects(): void
+    {
+        $this->assertSame('object', Type::parseString('object&object')->getId());
+        $this->assertSame('static', Type::parseString('object&static')->getId());
+        $this->assertSame('static&object{a:int}', Type::parseString('object{a: int}&static')->getId());
+        $this->assertSame('static&object{a:int}', Type::parseString('static&object{a: int}')->getId());
+        $this->assertSame('static&callable-object', Type::parseString('callable-object&static')->getId());
+    }
+
     public function testIntersectionOfAGenericArrayAndAShapeWithAKeyItDoesNotAllow(): void
     {
         $this->expectException(TypeParseTreeException::class);
@@ -3680,6 +3753,32 @@ final class TypeParseTest extends TestCase
         self::assertTrue($type->equals($unserialized), 'serialize() round trip');
     }
 
+    public function testUnserializedRecursiveUnionIsStillUnfolded(): void
+    {
+        $type = Union::makeRecursive([new TLiteralString('a'), new TInt()], ['from_docblock' => true]);
+        $unserialized = unserialize(serialize($type));
+
+        self::assertInstanceOf(Union::class, $unserialized);
+        self::assertCount(2, $unserialized->getRecursiveParts() ?? []);
+        self::assertSame($type->getId(), $unserialized->getId());
+        self::assertTrue($unserialized->from_docblock);
+        self::assertCount(1, $unserialized->getLiteralStrings());
+        self::assertCount(2, $unserialized->getAtomicTypes());
+    }
+
+    public function testSetFromDocblockOfRecursiveUnions(): void
+    {
+        $recursive = Union::makeRecursive([new TLiteralString('a'), new TInt()], ['from_docblock' => true]);
+
+        $type = $recursive->setFromDocblock(false);
+        self::assertFalse($type->from_docblock);
+        self::assertCount(2, $type->getRecursiveParts() ?? []);
+
+        $list = (new Union([Type::getListAtomic($recursive)]))->setFromDocblock(false)->getArray();
+        self::assertInstanceOf(TKeyedArray::class, $list);
+        self::assertFalse($list->getGenericValueType()->from_docblock);
+    }
+
     public function testStarProjectionNextToTemplate(): void
     {
         $type = Type::parseString('Relation<Model, TModel, *>', null, ['TModel' => ['Relation' => Type::getObject()]]);
@@ -4062,6 +4161,18 @@ final class TypeParseTest extends TestCase
         yield 'string|false' => ['string|false', 8_02_00, 'string|false', true];
         yield 'string|false before PHP 8.2' => ['string|false', 8_00_00, 'string|false', true];
         yield 'nullable false before PHP 8.2' => ['false|null', 8_01_00, 'bool|null', false];
+    }
+
+    public function testReplaceClassBoundingTheTemplateOfAClassString(): void
+    {
+        $type = Type::parseString(
+            'class-string<T>',
+            null,
+            ['T' => ['Foo' => new Union([new TNamedObject('OldName')])]],
+        )->replaceClassLike('OldName', 'NewName');
+
+        $this->assertSame('class-string<T:Foo as NewName>', $type->getId());
+        $this->assertSame('class-string<T>', $type->toNamespacedString(null, [], null, false));
     }
 
     #[DataProvider('nativeTypeProvider')]

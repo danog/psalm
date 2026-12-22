@@ -250,7 +250,6 @@ final class ReturnTypeVariables
         $template_result = MethodCallReturnTypeFetcher::withCallerStaticResolved($template_result);
         $arg_bounds = TemplateStandinTypeReplacer::getMostSpecificBounds(
             $template_result->lower_bounds[$template->param_name][$template->defining_class] ?? $bounds,
-            $codebase,
         );
         $arg_upper_bound = self::getUpperBound($statements_analyzer, $args, $params, $template, $template_result);
         $constraint = TemplateInferredTypeReplacer::replace($template->as, $template_result, $codebase);
@@ -298,7 +297,7 @@ final class ReturnTypeVariables
         $template_result->upper_bounds = [];
 
         foreach ($args as $offset => $arg) {
-            $param_type = ByRefArgumentAnalyzer::getParam($params, $arg, $offset)?->type;
+            $param_type = ArgumentsAnalyzer::getParamOfArg($params, $arg, $offset)?->type;
             $arg_type = $statements_analyzer->node_data->getType($arg->value);
 
             if (!$param_type || !$arg_type) {

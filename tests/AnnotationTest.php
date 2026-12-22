@@ -257,6 +257,30 @@ final class AnnotationTest extends TestCase
         );
     }
 
+    public function testVariadicListAnnotationWithWrongValuesIsReportedOnce(): void
+    {
+        $this->project_analyzer->getConfig()->throw_exception = false;
+        $this->project_analyzer->setPhpVersion('8.0', 'tests');
+
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile(
+            $file_path,
+            '<?php
+                /** @param list<int> $s */
+                function strings(string ...$s): void {
+                    echo implode(",", $s);
+                }',
+        );
+
+        $this->analyzeFile($file_path, new Context());
+
+        self::assertSame(
+            ['Parameter $s has wrong type \'int\', should be \'string\''],
+            array_column(IssueBuffer::getIssuesDataForFile($file_path), 'message'),
+        );
+    }
+
     #[DataProvider('providerClassTemplateWithInvalidBound')]
     public function testClassTemplateWithInvalidBoundStaysDeclared(string $template_tag): void
     {
@@ -555,6 +579,32 @@ final class AnnotationTest extends TestCase
                 function foo($_arr = false) {}
                 foo(false);
                 foo(["hello"]);',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testParamDefaultAllowedInConfigLeavesTheTemplateOfAClassStringBound(): void
+    {
+        Config::getInstance()->add_param_default_to_docblock_type = true;
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                final class A {}
+
+                /**
+                 * @template T of object
+                 * @param class-string<T>|scalar $_x
+                 * @return T|null
+                 */
+                function make($_x = []) {
+                    return null;
+                }
+
+                $_a = make(A::class);
+                /** @psalm-check-type-exact $_a = A|null */;
+                make([]);',
         );
 
         $this->analyzeFile('somefile.php', new Context());
@@ -2347,6 +2397,98 @@ final class AnnotationTest extends TestCase
                     foo(...["hello", "goodbye"]);
                     bar(...["hello", "goodbye"]);',
             ],
+            'variadicArrayAnnotationThatAcceptsStringKeys' => [
+                'code' => '<?php
+                    /** @param array<string> $s */
+                    function values(string ...$s): void {
+                        echo implode(",", $s);
+                    }
+                    /** @param array<int|string, string> $s */
+                    function intOrStringKeys(string ...$s): void {
+                        echo implode(",", $s);
+                    }
+                    /** @param array<string, string> $s */
+                    function stringKeys(string ...$s): void {
+                        echo implode(",", $s);
+                    }
+                    /** @param list<string> ...$s */
+                    function listItems(array ...$s): void {
+                        echo count($s);
+                    }
+                    /** @method void lists(list<string> ...$s) */
+                    interface WithMagicMethod {}
+                    /**
+                     * @param list<string> $s
+                     * @psalm-param array<string> $s
+                     */
+                    function replacedList(string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicListAnnotationWithoutNamedArguments' => [
+                'code' => '<?php
+                    /**
+                     * @no-named-arguments
+                     * @param list<string> $s
+                     * @return list<string>
+                     */
+                    function strings(string ...$s): array {
+                        return $s;
+                    }
+
+                    /** @no-named-arguments */
+                    final class A {
+                        /**
+                         * @param array<int, string> $s
+                         * @return list<string>
+                         */
+                        public function strings(string ...$s): array {
+                            return $s;
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicListAnnotationBeforeNamedArguments' => [
+                'code' => '<?php
+                    /** @param list<string> $s */
+                    function strings(string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '7.4',
+            ],
+            'variadicListAnnotationSuppressed' => [
+                'code' => '<?php
+                    /**
+                     * @param list<string> $s
+                     * @psalm-suppress MismatchingDocblockParamType
+                     */
+                    function strings(string ...$s): void {
+                        echo implode(",", $s);
+                    }
+
+                    interface I {
+                        /**
+                         * @param list<string> $s
+                         * @psalm-suppress MismatchingDocblockParamType
+                         */
+                        public function strings(string ...$s): void;
+                    }
+                    final class InheritsTheDocblock implements I {
+                        public function strings(string ...$s): void {
+                            echo implode(",", $s);
+                        }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'spreadOperatorByRefAnnotation' => [
                 'code' => '<?php
                     /**
@@ -3320,6 +3462,33 @@ final class AnnotationTest extends TestCase
                         }
                     }',
                 'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'promotedPropertyStaysNullableWhenItsDocblockLeavesNullOut' => [
+                'code' => '<?php
+                    final class A
+                    {
+                        public function __construct(
+                            /** @var positive-int */
+                            public ?int $a,
+                            /** @var int */
+                            public ?int $b = null,
+                        ) {
+                        }
+                    }
+
+                    $a = new A(null);
+                    $_a = $a->a;
+                    $_b = $a->b;
+
+                    if ($a->b === null) {
+                        echo "null";
+                    }',
+                'assertions' => [
+                    '$_a===' => 'int<1, max>|null',
+                    '$_b===' => 'int|null',
+                ],
                 'ignored_issues' => [],
                 'php_version' => '8.0',
             ],
@@ -5319,6 +5488,15 @@ final class AnnotationTest extends TestCase
                 'error_message' => 'InvalidDocblock - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:21'
                     . ' - Template T missing as type',
             ],
+            'noCrashOnMismatchedBracketsInFunctionTemplateAsType' => [
+                'code' => '<?php
+                    /**
+                     * @template T of array<int}
+                     */
+                    function foo() : void {}',
+                'error_message' => 'InvalidDocblock - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:21'
+                    . ' - Template T has invalid as type - Invalid string array<int',
+            ],
             'returnTypeNewLineIsIgnored' => [
                 'code' => '<?php
                     /**
@@ -5429,6 +5607,73 @@ final class AnnotationTest extends TestCase
                     function foo(string ...$_s) : void {}
                     foo(...[5]);',
                 'error_message' => 'InvalidScalarArgument',
+            ],
+            'variadicListAnnotationWithNamedArguments' => [
+                'code' => '<?php
+                    /** @param list<string> $s */
+                    function strings(string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'error_message' => 'MismatchingDocblockParamType - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:32'
+                    . ' - Parameter $s has wrong type \'list<string>\', should be \'array<array-key, string',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicIntKeysAnnotationWithNamedArguments' => [
+                'code' => '<?php
+                    /** @param array<int, string> $s */
+                    function strings(string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'error_message' => 'MismatchingDocblockParamType - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:32'
+                    . ' - Parameter $s has wrong type \'array<int, string>\', should be \'array<array-key, string',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicShapeAnnotationWithNamedArguments' => [
+                'code' => '<?php
+                    /** @param array{0: int, 1?: string} $s */
+                    function strings(int|string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'error_message' => 'MismatchingDocblockParamType - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:32'
+                    . ' - Parameter $s has wrong type \'array{0: int, 1?: string}\', should be \'array<array-key, int|string',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicListAnnotationReplacingAnother' => [
+                'code' => '<?php
+                    /**
+                     * @param array<string> $s
+                     * @psalm-param list<string> $s
+                     */
+                    function strings(string ...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'error_message' => 'MismatchingDocblockParamType - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:37',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicListAnnotationWithoutNativeType' => [
+                'code' => '<?php
+                    /** @param list<string> $s */
+                    function strings(...$s): void {
+                        echo implode(",", $s);
+                    }',
+                'error_message' => 'MismatchingDocblockParamType - src' . DIRECTORY_SEPARATOR . 'somefile.php:2:32'
+                    . ' - Parameter $s has wrong type \'list<string>\', should be \'array<array-key, string',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'variadicListAnnotationOfAnInterfaceMethod' => [
+                'code' => '<?php
+                    interface I {
+                        /** @param list<string> $s */
+                        public function strings(string ...$s): void;
+                    }',
+                'error_message' => 'MismatchingDocblockParamType',
+                'error_levels' => [],
+                'php_version' => '8.0',
             ],
             'spreadOperatorByRefAnnotationBadCall1' => [
                 'code' => '<?php
@@ -5601,6 +5846,76 @@ final class AnnotationTest extends TestCase
                 'error_message' => 'InvalidArgument',
                 'error_levels' => [],
                 'php_version' => '8.0',
+            ],
+            'promotedPropertyDocblockTypeRepeatingItsNativeType' => [
+                'code' => '<?php
+                    final class A
+                    {
+                        public function __construct(
+                            /** @var int */
+                            public int $a,
+                        ) {
+                        }
+                    }
+
+                    function isInt(A $a): bool {
+                        return is_int($a->a);
+                    }',
+                'error_message' => 'RedundantCondition - src' . DIRECTORY_SEPARATOR . 'somefile.php:12:32',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'listOfAPromotedNativeArrayPropertyIsFromItsDocblock' => [
+                'code' => '<?php
+                    final class A
+                    {
+                        public function __construct(
+                            /** @var list<int> */
+                            public array $l,
+                        ) {
+                        }
+                    }
+
+                    function requireList(A $a): void {
+                        if (!array_is_list($a->l)) {
+                            throw new Exception();
+                        }
+                    }',
+                'error_message' => 'DocblockTypeContradiction',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'listOfADeclaredNativeArrayPropertyIsFromItsDocblock' => [
+                'code' => '<?php
+                    final class A
+                    {
+                        /** @var list<int> */
+                        public array $l = [];
+                    }
+
+                    function requireList(A $a): void {
+                        if (!array_is_list($a->l)) {
+                            throw new Exception();
+                        }
+                    }',
+                'error_message' => 'DocblockTypeContradiction',
+                'error_levels' => [],
+                'php_version' => '8.1',
+            ],
+            'listOfANativeArrayReturnIsFromItsDocblock' => [
+                'code' => '<?php
+                    /** @return list<int> */
+                    function getList(): array {
+                        return [1];
+                    }
+
+                    $list = getList();
+                    if (!array_is_list($list)) {
+                        throw new Exception();
+                    }',
+                'error_message' => 'DocblockTypeContradiction',
+                'error_levels' => [],
+                'php_version' => '8.1',
             ],
             'promotedPropertyDuplicateDoc' => [
                 'code' => '<?php

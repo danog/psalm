@@ -9,6 +9,7 @@ use Psalm\Codebase;
 use Psalm\Internal\Type\Comparator\TypeComparisonResult;
 use Psalm\Internal\Type\Comparator\UnionTypeComparator;
 use Psalm\Internal\TypeVisitor\ContainsTypeVariableVisitor;
+use Psalm\Internal\TypeVisitor\OwnTemplatesRemover;
 use Psalm\Internal\TypeVisitor\TypeVariableResolver;
 use Psalm\Issue\ArgumentTypeCoercion;
 use Psalm\Issue\IncompatibleTypeParameters;
@@ -206,9 +207,7 @@ final class TypeVariableTracker
     private function hasTypeVariable(TemplateBound $bound): bool
     {
         if ($bound->has_type_variable === null) {
-            $visitor = new ContainsTypeVariableVisitor();
-            $visitor->traverseArray([$bound->type]);
-            $bound->has_type_variable = $visitor->matches();
+            $bound->has_type_variable = (new ContainsTypeVariableVisitor())->isIn($bound->type);
         }
 
         return $bound->has_type_variable;
@@ -427,10 +426,7 @@ final class TypeVariableTracker
             // a bound that names the variable itself (`T of Comparable<T>`) is checked for what the variable holds
             if ($bounds->lower_bounds) {
                 foreach ($upper_bounds as $i => $upper_bound) {
-                    $visitor = new ContainsTypeVariableVisitor($name);
-                    $visitor->traverseArray([$upper_bound->type]);
-
-                    if ($visitor->matches()) {
+                    if ((new ContainsTypeVariableVisitor($name))->isIn($upper_bound->type)) {
                         $resolved_bound = clone $upper_bound;
                         (new TypeVariableResolver($codebase, false, false, false))->traverse($resolved_bound->type);
                         $upper_bounds[$i] = $resolved_bound;
@@ -775,6 +771,10 @@ final class TypeVariableTracker
                 // whether the key an element is compared from is optional says nothing about the type
                 $requirement_type = $requirement->type->setPossiblyUndefined(false, false);
                 $earlier_type = $earlier_bound->type->setPossiblyUndefined(false, false);
+                // `$this` has the templates of its class in the type of a property, not in a declared return type
+                $own_templates_remover = new OwnTemplatesRemover($codebase);
+                $own_templates_remover->traverse($requirement_type);
+                $own_templates_remover->traverse($earlier_type);
 
                 // as for a declared type, `Box<1|2>` is accepted as a `Box<int>`
                 $is_compatible = $earlier_bound->type->containsAnyLiteral()

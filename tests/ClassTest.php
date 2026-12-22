@@ -129,6 +129,144 @@ final class ClassTest extends TestCase
     }
 
     /**
+     * @param list<string> $expected_issues line and type of each issue
+     */
+    #[DataProvider('providerClassLikesThatExtendEachOther')]
+    public function testClassLikesThatExtendEachOtherAreReported(string $code, array $expected_issues): void
+    {
+        $this->testConfig->throw_exception = false;
+        $file_path = self::$src_dir_path . 'somefile.php';
+
+        $this->addFile($file_path, $code);
+
+        $this->analyzeFile($file_path, new Context());
+
+        self::assertSame($expected_issues, array_map(
+            static fn(IssueData $issue): string => $issue->line_from . ' ' . $issue->type,
+            IssueBuffer::getIssuesDataForFile($file_path),
+        ));
+    }
+
+    /**
+     * @return iterable<string, array{code: string, expected_issues: list<string>}>
+     * @psalm-pure
+     */
+    public static function providerClassLikesThatExtendEachOther(): iterable
+    {
+        return [
+            'propertyOfATemplate' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @extends B<T>
+                     */
+                    class A extends B {
+                        /** @var T|null */
+                        public $p = null;
+                    }
+                    /**
+                     * @template T
+                     * @extends A<T>
+                     */
+                    class B extends A {
+                        /** @var T|null */
+                        public $p = null;
+                    }',
+                'expected_issues' => ['6 CircularReference'],
+            ],
+            'propertyOfClassesWithoutTemplates' => [
+                'code' => '<?php
+                    class A extends B { public int $p = 1; }
+                    class B extends C { public int $p = 1; }
+                    class C extends A { public int $p = 1; }
+                    final class Child extends B { public int $p = 1; }',
+                'expected_issues' => ['2 CircularReference'],
+            ],
+            'propertyOfAClassThatExtendsItself' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @extends A<T>
+                     */
+                    class A extends A {
+                        /** @var T|null */
+                        public $p = null;
+                    }
+                    new A();',
+                'expected_issues' => ['6 CircularReference'],
+            ],
+            'newObjectOfTemplatedClasses' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @extends B<T>
+                     */
+                    class A extends B {
+                        /** @var T */
+                        private $t;
+                        /** @param T $t */
+                        public function __construct($t) { $this->t = $t; }
+                        /** @return T */
+                        public function get() { return $this->t; }
+                    }
+                    /**
+                     * @template T
+                     * @extends A<T>
+                     */
+                    class B extends A {}
+                    /** @extends B<int> */
+                    final class Child extends B {}
+                    function takesString(string $s): void {}
+                    takesString((new A(1))->get());
+                    takesString((new B(1))->get());
+                    takesString((new Child(1))->get());',
+                'expected_issues' => [
+                    '6 CircularReference',
+                    '22 InvalidScalarArgument',
+                    '23 InvalidScalarArgument',
+                    '24 InvalidScalarArgument',
+                ],
+            ],
+            'iterationOfTemplatedInterfaces' => [
+                'code' => '<?php
+                    /**
+                     * @template T
+                     * @extends B<T>
+                     * @extends IteratorAggregate<int, T>
+                     */
+                    interface A extends B, IteratorAggregate {}
+                    /**
+                     * @template T
+                     * @extends A<T>
+                     */
+                    interface B extends A {}
+                    /** @param A<string> $a */
+                    function f(A $a): void {
+                        foreach ($a as $value) {
+                            echo $value;
+                        }
+                    }',
+                'expected_issues' => ['7 CircularReference'],
+            ],
+            'constantOfAClass' => [
+                'code' => '<?php
+                    class A extends B { const int X = 1; }
+                    class B extends A { const int Y = self::X; }
+                    echo A::X, B::X, B::Y;',
+                'expected_issues' => ['2 CircularReference'],
+            ],
+            'constantOfAnInterface' => [
+                'code' => '<?php
+                    interface A extends B { const int X = 1; }
+                    interface B extends A { const int Y = self::X; }
+                    final class C implements A {}
+                    echo A::X, B::X, B::Y, C::X;',
+                'expected_issues' => ['2 CircularReference'],
+            ],
+        ];
+    }
+
+    /**
      * @psalm-capabilities read-props|write-this-props|write-props
      */
     public function testExtendsMysqli(): void
@@ -764,6 +902,70 @@ final class ClassTest extends TestCase
                      */
                     function f(string $class): A {
                         return new $class(1);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'newOfTheClassOfAFinalObject' => [
+                'code' => '<?php
+                    abstract class Base {
+                        public function __construct(public string $s) {}
+                    }
+                    final class A extends Base {}
+                    final class B extends Base {}
+
+                    function f(A $a): A {
+                        return new ($a::class)("x");
+                    }
+
+                    function g(A|B $a): Base {
+                        $class = $a::class;
+                        return new $class("x");
+                    }
+
+                    /**
+                     * @param class-string<A> $class
+                     */
+                    function h(string $class): A {
+                        return new $class("x");
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'newOfAnUnknownClassRunsItsArgumentsOnce' => [
+                'code' => '<?php
+                    /** @param class-string $class */
+                    function f(string $class): int {
+                        $i = 0;
+                        new $class($i++);
+                        return $i;
+                    }
+
+                    /** @var class-string $class */
+                    $class = stdClass::class;
+                    $i = 0;
+                    $list = [];
+                    $object = new $class($i++, $list[] = "a");',
+                'assertions' => [
+                    '$i===' => '1',
+                    '$list===' => "list{'a'}",
+                ],
+                'ignored_issues' => ['MixedMethodCall'],
+            ],
+            'newParentInAClosureOfAClassExtendingAnAlias' => [
+                'code' => '<?php
+                    class A {
+                        public function __construct(public int $i) {}
+                    }
+                    class_alias(A::class, "AliasOfA");
+
+                    class B extends AliasOfA {
+                        /** @return Closure(): A */
+                        public function f(): Closure {
+                            return fn(): A => new parent(1);
+                        }
                     }',
                 'assertions' => [],
                 'ignored_issues' => [],
@@ -1785,6 +1987,48 @@ final class ClassTest extends TestCase
                     class Child extends OldName {}',
                 'assertions' => [],
                 'ignored_issues' => ['TypeDoesNotContainType'],
+            ],
+            'aliasedInterfaceATraitRequires' => [
+                'code' => '<?php
+                    interface NewI {}
+                    class_alias(NewI::class, OldI::class);
+
+                    /** @psalm-require-implements NewI */
+                    trait T {}
+
+                    class A implements OldI {
+                        use T;
+                    }
+
+                    class B extends A {
+                        use T;
+                    }
+
+                    function takesNew(NewI $_): void {}
+                    takesNew(new A());
+                    takesNew(new B());',
+            ],
+            'aliasOfTheInterfaceATraitRequires' => [
+                'code' => '<?php
+                    interface NewI {}
+                    class_alias(NewI::class, OldI::class);
+
+                    /** @psalm-require-implements OldI */
+                    trait T {}
+
+                    class A implements NewI {
+                        use T;
+                    }
+
+                    class NewC {}
+                    class_alias(NewC::class, OldC::class);
+
+                    /** @psalm-require-extends OldC */
+                    trait U {}
+
+                    class B extends NewC {
+                        use U;
+                    }',
             ],
             'classAliasInterfaceMethodCall' => [
                 'code' => '<?php
@@ -3219,6 +3463,26 @@ final class ClassTest extends TestCase
                     class FooClass extends BaseClass {}
                     PHP,
             ],
+            'inheritorsNamedByATypeAliasAreAllowed' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /**
+                     * @psalm-type Allowed = FooClass|BarClass
+                     * @psalm-inheritors Allowed
+                     */
+                    interface BaseInterface {}
+                    class FooClass implements BaseInterface {}
+                    class BarClass implements BaseInterface {}
+
+                    /**
+                     * @psalm-import-type Allowed from BaseInterface as Imported
+                     * @psalm-inheritors Imported|ChildInterface
+                     */
+                    interface OtherInterface {}
+                    class BazClass extends FooClass implements OtherInterface {}
+                    interface ChildInterface extends OtherInterface {}
+                    PHP,
+            ],
             'unionInheritorIsAllowed' => [
                 'code' => <<<'PHP'
                     <?php
@@ -3720,6 +3984,37 @@ final class ClassTest extends TestCase
                 'error_levels' => [],
                 'php_version' => '8.0',
             ],
+            'newOfTheClassOfAFinalObjectChecksTheConstructorArguments' => [
+                'code' => '<?php
+                    abstract class Base {
+                        public function __construct(public string $val) {}
+                    }
+                    final class A extends Base {}
+
+                    function f(A $a): A {
+                        return new ($a::class)();
+                    }',
+                'error_message' => 'TooFewArguments',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'classStringOfAFinalClassNewChecksTheConstructorArguments' => [
+                'code' => '<?php
+                    abstract class Base {
+                        public function __construct(public string $val) {}
+                    }
+                    final class A extends Base {}
+
+                    /**
+                     * @param class-string<A> $class
+                     */
+                    function f(string $class): A {
+                        return new $class(5);
+                    }',
+                'error_message' => 'InvalidScalarArgument',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
             'classStringNewWithTooManyArguments' => [
                 'code' => '<?php
                     /**
@@ -4057,6 +4352,51 @@ final class ClassTest extends TestCase
                         return new $class(5);
                     }',
                 'error_message' => 'UnsafeInstantiation - src' . DIRECTORY_SEPARATOR . 'somefile.php:12:32',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'newOfTheGetClassOfAnObjectIsUnsafe' => [
+                'code' => '<?php
+                    class A {
+                        public function __construct(int $i) {}
+                    }
+
+                    function f(A $a): A {
+                        return new (get_class($a))(1);
+                    }',
+                'error_message' => 'UnsafeInstantiation - src' . DIRECTORY_SEPARATOR . 'somefile.php:7:32',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'newOfAnObjectThatMayBeOfAChildClassIsUnsafe' => [
+                'code' => '<?php
+                    class A {
+                        public function __construct(public int $i) {}
+                    }
+
+                    function f(A $given, bool $use_given): A {
+                        $a = new A(1);
+                        if ($use_given) {
+                            $a = $given;
+                        }
+                        return new $a(2);
+                    }',
+                'error_message' => 'UnsafeInstantiation',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'newParentInAClosureChecksTheConstructorArguments' => [
+                'code' => '<?php
+                    class A {
+                        public function __construct(int $i) {}
+                    }
+                    class B extends A {
+                        public function f(): void {
+                            $new = fn(): A => new parent("a");
+                            $new();
+                        }
+                    }',
+                'error_message' => 'InvalidScalarArgument',
                 'error_levels' => [],
                 'php_version' => '8.0',
             ],
@@ -4978,6 +5318,19 @@ final class ClassTest extends TestCase
                 'error_message' => 'InheritorViolation',
                 'error_levels' => [],
             ],
+            'classCannotExtendIfNotInInheritorsNamedByATypeAlias' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /**
+                     * @psalm-type Allowed = FooClass
+                     * @psalm-inheritors Allowed
+                     */
+                    class BaseClass {}
+                    class FooClass extends BaseClass {}
+                    class BazClass extends BaseClass {}
+                    PHP,
+                'error_message' => 'InheritorViolation - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:1',
+            ],
             'classCannotExtendIfNotInInheritorsUsingPhpstanSealed' => [
                 'code' => <<<'PHP'
                     <?php
@@ -5108,7 +5461,7 @@ final class ClassTest extends TestCase
                     final class Tagged {}
                     (new ReflectionClass(Tagged::class))->getAttributes("TagAlias");',
                 'error_message' => 'Attribute TagAlias cannot be used on a class',
-                'error_levels' => [],
+                'error_levels' => ['ArgumentTypeCoercion'],
                 'php_version' => '8.0',
             ],
             'classAliasCallableArray' => [

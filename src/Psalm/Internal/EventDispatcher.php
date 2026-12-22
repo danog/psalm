@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Psalm\Internal;
 
 use Psalm\Internal\Crash\CrashContext;
+use Psalm\Internal\Provider\AddRemoveTaints\HtmlFunctionTainter;
+use Psalm\Internal\Provider\AddRemoveTaints\JsonFunctionTainter;
 use Psalm\Plugin\EventHandler\AddCallTaintsInterface;
 use Psalm\Plugin\EventHandler\AddTaintsInterface;
 use Psalm\Plugin\EventHandler\AfterAnalysisInterface;
@@ -70,7 +72,7 @@ final class EventDispatcher
      *
      * Called after function calls to functions defined in the project.
      *
-     * Allows influencing the return type and adding of modifications.
+     * Allows adding of modifications, but not influencing the return type.
      *
      * @var list<class-string<AfterFunctionCallAnalysisInterface>>
      */
@@ -207,6 +209,12 @@ final class EventDispatcher
     public array $remove_taints_checks = [];
 
     /**
+     * Whether $add_taints_checks or $remove_taints_checks has the handler of a plugin: those Psalm registers only
+     * change the taints of function calls
+     */
+    public bool $plugins_change_taints = false;
+
+    /**
      * Static methods to be called to see what taints the values going into and coming out of a call take
      *
      * @var list<class-string<AddCallTaintsInterface>>
@@ -296,10 +304,15 @@ final class EventDispatcher
 
         if (is_subclass_of($class, AddTaintsInterface::class)) {
             $this->add_taints_checks[] = $class;
+            $this->plugins_change_taints = true;
         }
 
         if (is_subclass_of($class, RemoveTaintsInterface::class)) {
             $this->remove_taints_checks[] = $class;
+
+            if ($class !== HtmlFunctionTainter::class && $class !== JsonFunctionTainter::class) {
+                $this->plugins_change_taints = true;
+            }
         }
 
         if (is_subclass_of($class, AddCallTaintsInterface::class)) {
@@ -534,7 +547,7 @@ final class EventDispatcher
         }
     }
 
-    public function dispatchAfterClassLikeAnalysis(AfterClassLikeAnalysisEvent $event): ?false
+    public function dispatchAfterClassLikeAnalysis(AfterClassLikeAnalysisEvent $event): void
     {
         foreach ($this->after_classlike_checks as $handler) {
             try {
@@ -547,15 +560,13 @@ final class EventDispatcher
                     )
                     : $handler::afterStatementAnalysis($event)) === false
                 ) {
-                    return false;
+                    return;
                 }
             } catch (Throwable $e) {
                 CrashContext::recordHook($e, AfterClassLikeAnalysisInterface::class, $handler);
                 throw $e;
             }
         }
-
-        return null;
     }
 
     public function dispatchAfterClassLikeVisit(AfterClassLikeVisitEvent $event): void

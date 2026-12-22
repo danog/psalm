@@ -629,7 +629,10 @@ final class TypeChecker extends TypeVisitor
 
             if ($expected_template_name !== null) {
                 foreach ($expected_type_params[$expected_template_name] as $defining_class => $expected_type_param) {
-                    if (TemplateDefaults::isLeftToBound($type_param, $expected_type_param)) {
+                    // a bare class name is filled in with the bounds, which may name each other
+                    if ($atomic->getProjection($i) === TypeArgumentProjection::Omitted
+                        || TemplateDefaults::isLeftToBound($type_param, $expected_type_param)
+                    ) {
                         continue;
                     }
 
@@ -716,7 +719,7 @@ final class TypeChecker extends TypeVisitor
         return $param_variances;
     }
 
-    public function checkScalarClassConstant(TClassConstant $atomic): void
+    private function checkScalarClassConstant(TClassConstant $atomic): void
     {
         $is_relative = $atomic->fq_classlike_name === 'self' || $atomic->fq_classlike_name === 'static';
         // in a trait, the context's self is the class using it
@@ -938,7 +941,7 @@ final class TypeChecker extends TypeVisitor
         );
     }
 
-    public function checkTemplateParam(TTemplateParam|TTemplateParamClass $atomic): void
+    private function checkTemplateParam(TTemplateParam|TTemplateParamClass $atomic): void
     {
         if (str_starts_with($atomic->defining_class, 'fn-')
             || $atomic->defining_class === 'class-string-map'
@@ -1044,7 +1047,7 @@ final class TypeChecker extends TypeVisitor
      * Reports an intersection deferred until the class constants and type aliases it refers to are known, when
      * Psalm has no type for it or no value has all of its types, as for one Psalm intersects when parsing it
      */
-    public function checkIntersection(TIntersection $atomic): void
+    private function checkIntersection(TIntersection $atomic): void
     {
         $codebase = $this->source->getCodebase();
         $self_class = $this->context->self ?? $this->source->getFQCLN();
@@ -1122,7 +1125,7 @@ final class TypeChecker extends TypeVisitor
         );
     }
 
-    public function checkResource(TResource $atomic): void
+    private function checkResource(TResource $atomic): void
     {
         if (!$atomic->from_docblock) {
             IssueBuffer::maybeAdd(

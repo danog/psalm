@@ -82,12 +82,12 @@ final class StaticCallAnalyzer extends CallAnalyzer
         $codebase = $statements_analyzer->codebase;
 
         // unlike static::, a class it names (parent::, self::, A::) has the call run that method, and no override
-        if ($stmt->class instanceof PhpParser\Node\Name
-            && $stmt->class->toLowerString() !== 'static'
-            && !$stmt->isFirstClassCallable()
-        ) {
+        if (!$stmt->isFirstClassCallable()) {
+            $names_class = $stmt->class instanceof PhpParser\Node\Name
+                && $stmt->class->toLowerString() !== 'static';
+
             foreach ($stmt->getArgs() as $arg) {
-                $arg->value->setAttribute(ArgumentAnalyzer::NON_VIRTUAL_CALL_ATTRIBUTE, true);
+                $arg->value->setAttribute(ArgumentAnalyzer::NON_VIRTUAL_CALL_ATTRIBUTE, $names_class);
             }
         }
 
@@ -662,8 +662,9 @@ final class StaticCallAnalyzer extends CallAnalyzer
         }
 
         // the constructor of a stubbed class isn't analysed (a stub has no body, and the real constructor is in
-        // another file): the properties of its class, and of the stubbed classes it extends, are taken as initialized
-        // by it. A stubbed userland constructor may also initialize properties of non-stubbed ancestors.
+        // another file): the properties of its class, and of the stubbed classes it extends, the traits they use
+        // included, are taken as initialized by it. A stubbed userland constructor may also initialize properties of
+        // non-stubbed ancestors.
         if (!$construct_class_storage->stubbed) {
             return;
         }
@@ -672,32 +673,27 @@ final class StaticCallAnalyzer extends CallAnalyzer
             $construct_class_storage,
             $codebase->config,
         );
-        $ancestor_class_storage = $construct_class_storage;
-        while (true) {
-            foreach ($ancestor_class_storage->properties as $property_name => $property_storage) {
-                $context_type = $context->vars_in_scope['$this->' . $property_name] ?? null;
-                if (!$property_storage->is_static
-                    && (!$context_type || !$context_type->initialized)
-                    && self::isPropertyOf($self_storage, $property_name, $ancestor_class_storage)
-                ) {
-                    $context->vars_in_scope['$this->' . $property_name]
-                        = ($property_storage->type ?? Type::getMixed())->setProperties([
-                            'initialized_class' => $construct_fq_class_name,
-                            'initialized' => true,
-                        ]);
-                }
-            }
-
-            if ($ancestor_class_storage->parent_class === null) {
-                break;
-            }
-
-            $ancestor_class_storage = $codebase->classlike_storage_provider->get(
-                $ancestor_class_storage->parent_class,
-            );
+        foreach ([$construct_class_storage->name, ...$construct_class_storage->parent_classes] as $class_name) {
+            $ancestor_class_storage = $codebase->classlike_storage_provider->get($class_name);
 
             if (!$userland_constructor && !$ancestor_class_storage->stubbed) {
                 break;
+            }
+
+            foreach (ClassAnalyzer::getWithUsedTraits($codebase, $ancestor_class_storage) as $declaring_storage) {
+                foreach ($declaring_storage->properties as $property_name => $property_storage) {
+                    $context_type = $context->vars_in_scope['$this->' . $property_name] ?? null;
+                    if (!$property_storage->is_static
+                        && (!$context_type || !$context_type->initialized)
+                        && self::isPropertyOf($self_storage, $property_name, $declaring_storage)
+                    ) {
+                        $context->vars_in_scope['$this->' . $property_name]
+                            = ($property_storage->type ?? Type::getMixed())->setProperties([
+                                'initialized_class' => $construct_fq_class_name,
+                                'initialized' => true,
+                            ]);
+                    }
+                }
             }
         }
     }
@@ -708,7 +704,7 @@ final class StaticCallAnalyzer extends CallAnalyzer
      *
      * @psalm-mutation-free
      */
-    private static function isPropertyOf(
+    public static function isPropertyOf(
         ClassLikeStorage $storage,
         string $property_name,
         ClassLikeStorage $ancestor_storage,
@@ -863,8 +859,6 @@ final class StaticCallAnalyzer extends CallAnalyzer
 
         // the return of the body the call runs, keyed like the nodes of its parameters: that of the class the
         // method is analyzed as one of, not the class the call names, which may inherit it
-        $get_return_node = null;
-
         if (!$method_storage) {
             $method_source = DataFlowNode::getForCallableReturn($cased_method_id);
         } else {
@@ -879,19 +873,15 @@ final class StaticCallAnalyzer extends CallAnalyzer
                 ? InheritedMethodTaints::getBodySuffix($statements_analyzer, $body_class, $declaring_method_id)
                 : null;
 
-            $get_return_node = static fn(?CodeLocation $location, int $taints = 0): DataFlowNode
-                => InheritedMethodTaints::withMethodSuffix(
-                    $declaring_method_id ?? $method_id,
-                    $body_suffix,
-                    static fn(): DataFlowNode => DataFlowNode::getForMethodReturn(
-                        $cased_body_method_id,
-                        $method_storage,
-                        $location,
-                        $taints,
-                    ),
-                );
-
-            $method_source = $get_return_node($specialization_location);
+            $method_source = InheritedMethodTaints::withMethodSuffix(
+                $declaring_method_id ?? $method_id,
+                $body_suffix,
+                static fn(): DataFlowNode => DataFlowNode::getForMethodReturn(
+                    $cased_body_method_id,
+                    $method_storage,
+                    $specialization_location,
+                ),
+            );
         }
 
         $graph->addNode($method_source);
@@ -975,29 +965,20 @@ final class StaticCallAnalyzer extends CallAnalyzer
             }
         }
 
-        // as for the methods of objects (see MethodCallReturnTypeFetcher)
-        $taint_source_types = 0;
-        if ($method_storage && $get_return_node) {
-            $taint_source_types = $method_storage->taint_source_types
-                ?: MethodCallReturnTypeFetcher::getSourceTaintsOfOverride($codebase, $method_id, $method_storage);
-        }
-
-        if ($method_storage && $get_return_node && $taint_source_types !== 0) {
-            $method_node = $get_return_node(
-                null,
-                $taint_source_types
-                    & ~($method_storage->signature_return_type?->getTaintsToRemove($codebase->getInputTaints()) ?? 0),
-            );
-
-            $taint_flow_graph->addSource($method_node);
+        // the paths into the node of a call that isn't specialized are those of every call: what this one adds and
+        // removes is on the node of its own above
+        if ($specialization_location === null) {
+            $added_taints = 0;
+            $removed_taints = 0;
         }
 
         if ($method_storage) {
-            FunctionCallReturnTypeFetcher::addReturnKeySources(
+            MethodCallReturnTypeFetcher::taintUsingStorage(
+                $codebase,
+                $method_id,
                 $method_storage,
                 $taint_flow_graph,
                 $method_source,
-                $codebase->getInputTaints(),
             );
 
             FunctionCallReturnTypeFetcher::taintUsingFlows(
