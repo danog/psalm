@@ -83,6 +83,27 @@ final class ParamTypeManipulationTest extends FileManipulationTestCase
                 'issues_to_fix' => ['MismatchingDocblockParamType'],
                 'safe_types' => true,
             ],
+            'fixListDocblockTypeOfVariadicParam' => [
+                'input' => '<?php
+                    /**
+                     * @param list<string> $s the strings
+                     */
+                    function foo(string ...$s): string {
+                        return implode(",", $s);
+                    }',
+                'output' => '<?php
+                    /**
+                     * @param string[] $s the strings
+                     *
+                     * @psalm-param array<string> $s
+                     */
+                    function foo(string ...$s): string {
+                        return implode(",", $s);
+                    }',
+                'php_version' => '8.0',
+                'issues_to_fix' => ['MismatchingDocblockParamType'],
+                'safe_types' => true,
+            ],
             'fixNamespacedMismatchingDocblockParamsType70' => [
                 'input' => '<?php
                     namespace Foo\Bar {
@@ -129,6 +150,40 @@ final class ParamTypeManipulationTest extends FileManipulationTestCase
                          * @psalm-param \'hello\' $a
                          */
                         public function fooFoo(string $a): void {}
+                    }
+
+                    (new C)->fooFoo("hello");',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['MissingParamType'],
+                'safe_types' => true,
+            ],
+            'noNativeParamTypeWhenAParentIsCalledByAVariableName' => [
+                'input' => '<?php
+                    abstract class Base {}
+
+                    class C extends Base {
+                        public function fooFoo($a): void {}
+                    }
+
+                    function call(Base $base, string $method): void {
+                        $base->$method(1);
+                    }
+
+                    (new C)->fooFoo("hello");',
+                'output' => '<?php
+                    abstract class Base {}
+
+                    class C extends Base {
+                        /**
+                         * @param string $a
+                         *
+                         * @psalm-param \'hello\' $a
+                         */
+                        public function fooFoo($a): void {}
+                    }
+
+                    function call(Base $base, string $method): void {
+                        $base->$method(1);
                     }
 
                     (new C)->fooFoo("hello");',

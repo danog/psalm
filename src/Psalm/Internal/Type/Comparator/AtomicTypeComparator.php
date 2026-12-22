@@ -14,6 +14,7 @@ use Psalm\Internal\Type\TemplateInferredTypeReplacer;
 use Psalm\Internal\Type\TemplateResult;
 use Psalm\Internal\Type\TemplateStandinTypeReplacer;
 use Psalm\Internal\Type\TypeExpander;
+use Psalm\Internal\TypeVisitor\ClassStringMapBoundReplacer;
 use Psalm\Storage\Capabilities;
 use Psalm\Storage\TemplateVariance;
 use Psalm\Type;
@@ -911,9 +912,16 @@ final class AtomicTypeComparator
         if ($container_type_part instanceof TIterable) {
             if ($input_type_part instanceof TArray
                 || $input_type_part instanceof TKeyedArray
+                || $input_type_part instanceof TClassStringMap
             ) {
                 if ($input_type_part instanceof TKeyedArray) {
                     $input_type_part = $input_type_part->getGenericArrayType();
+                } elseif ($input_type_part instanceof TClassStringMap) {
+                    // the classes of the bound and their objects
+                    $input_type_part = new TArray([
+                        ClassStringMapBoundReplacer::getKeyType($input_type_part),
+                        ClassStringMapBoundReplacer::getValueType($input_type_part),
+                    ]);
                 }
 
                 $all_types_contain = true;
@@ -1574,6 +1582,11 @@ final class AtomicTypeComparator
         Atomic $other,
         bool $allow_interface_equality,
     ): bool {
+        if ($template instanceof TTemplateParamClass && $other instanceof TTemplateParamClass) {
+            $template = $template->getTemplateParam();
+            $other = $other->getTemplateParam();
+        }
+
         if (!$template instanceof TTemplateParam) {
             return false;
         }
@@ -1587,14 +1600,14 @@ final class AtomicTypeComparator
             return $other instanceof TNull;
         }
 
-        // a value of a template is a value of its bound: `T of numeric` can be a numeric string
-        foreach ($template->as->getAtomicTypes() as $bound_part) {
-            if (self::canBeIdentical($codebase, $bound_part, $other, $allow_interface_equality)) {
-                return true;
-            }
-        }
-
-        return false;
+        // a value of a template is a value of its bound: `T of numeric` can be a numeric string, and `T of key-of<U>`
+        // a key of U's bound
+        return UnionTypeComparator::canExpressionTypesBeIdentical(
+            $codebase,
+            $template->as,
+            new Union([$other]),
+            $allow_interface_equality,
+        );
     }
 
     /**

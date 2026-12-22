@@ -14,6 +14,7 @@ use Psalm\Internal\Analyzer\SourceAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\ArrayAnalyzer;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
 use Psalm\Internal\MethodIdentifier;
+use Psalm\Internal\Type\ArrayType;
 use Psalm\Internal\Type\TypeCombiner;
 use Psalm\Issue\InvalidArgument;
 use Psalm\Issue\PossiblyInvalidArgument;
@@ -126,6 +127,10 @@ final class ArrayColumnReturnTypeProvider implements FunctionReturnTypeProviderI
             && $first_arg_type->hasArray()
         ) {
             $input_array = $first_arg_type->getArray();
+            // an empty array has no rows to take a column from
+            if ($input_array instanceof TArray && $input_array->isEmptyArray()) {
+                return Type::getEmptyArray();
+            }
             if ($input_array instanceof TKeyedArray && !$input_array->fallback_params
                 && ($value_column_name !== null || $value_column_name_is_null)
                 && !($third_arg_type && !$key_column_name)
@@ -258,11 +263,7 @@ final class ArrayColumnReturnTypeProvider implements FunctionReturnTypeProviderI
                 }
             }
 
-            if ($input_array instanceof TKeyedArray) {
-                $row_type = $input_array->getGenericValueType();
-            } elseif ($input_array instanceof TArray) {
-                $row_type = $input_array->type_params[1];
-            }
+            $row_type = ArrayType::infer($input_array)?->value;
 
             $row_shape = self::getRowShape(
                 $row_type,
@@ -271,8 +272,7 @@ final class ArrayColumnReturnTypeProvider implements FunctionReturnTypeProviderI
                 $code_location,
             );
 
-            $input_array_not_empty = $input_array instanceof TNonEmptyArray ||
-                ($input_array instanceof TKeyedArray && $input_array->isNonEmpty());
+            $input_array_not_empty = ArrayType::isNonEmpty($input_array);
         }
 
 
@@ -521,15 +521,9 @@ final class ArrayColumnReturnTypeProvider implements FunctionReturnTypeProviderI
         $codebase = $statements_source->getCodebase();
 
         foreach ($array_type->getAtomicTypes() as $array_atomic) {
-            if ($array_atomic instanceof TArray) {
-                $row_types = $array_atomic->type_params[1]->getAtomicTypes();
-            } elseif ($array_atomic instanceof TKeyedArray) {
-                $row_types = $array_atomic->getGenericValueType()->getAtomicTypes();
-            } else {
-                continue;
-            }
+            $array = ArrayType::infer($array_atomic);
 
-            foreach ($row_types as $row_atomic) {
+            foreach ($array?->value->getAtomicTypes() ?? [] as $row_atomic) {
                 if (!$row_atomic instanceof TNamedObject
                     || !$codebase->classOrInterfaceExists($row_atomic->value)
                 ) {
