@@ -1322,6 +1322,31 @@ final class MissingReturnTypeTest extends FileManipulationTestCase
                 'issues_to_fix' => ['MissingReturnType'],
                 'safe_types' => true,
             ],
+            'addMissingReturnTypeKeepsMoreThanThreeLiterals' => [
+                'input' => '<?php
+                    /**
+                     * @param "a"|"b"|"c"|"d" $mode
+                     * @param 1|2|3|4 $level
+                     */
+                    function foo($mode, $level) {
+                        return ["mode" => $mode, "level" => $level];
+                    }',
+                'output' => '<?php
+                    /**
+                     * @param "a"|"b"|"c"|"d" $mode
+                     * @param 1|2|3|4 $level
+                     *
+                     * @return (int|string)[]
+                     *
+                     * @psalm-return array{mode: \'a\'|\'b\'|\'c\'|\'d\', level: 1|2|3|4}
+                     */
+                    function foo($mode, $level) {
+                        return ["mode" => $mode, "level" => $level];
+                    }',
+                'php_version' => '5.6',
+                'issues_to_fix' => ['MissingReturnType'],
+                'safe_types' => true,
+            ],
             'addMissingNullableStringReturnType56' => [
                 'input' => '<?php
                     function foo() {
@@ -1606,6 +1631,34 @@ final class MissingReturnTypeTest extends FileManipulationTestCase
                      * @return string[]
                      *
                      * @psalm-return array<string>
+                     */
+                    function bar(): array {
+                        return foo();
+                    }',
+                'php_version' => '7.1',
+                'issues_to_fix' => ['MissingReturnType'],
+                'safe_types' => true,
+            ],
+            'addMissingNonEmptyArrayReturnTypeFromCall71' => [
+                'input' => '<?php
+                    /** @return non-empty-array<string, int> */
+                    function foo(): array {
+                        return ["a" => 1];
+                    }
+
+                    function bar() {
+                        return foo();
+                    }',
+                'output' => '<?php
+                    /** @return non-empty-array<string, int> */
+                    function foo(): array {
+                        return ["a" => 1];
+                    }
+
+                    /**
+                     * @return int[]
+                     *
+                     * @psalm-return non-empty-array<string, int>
                      */
                     function bar(): array {
                         return foo();
@@ -2579,6 +2632,38 @@ final class MissingReturnTypeTest extends FileManipulationTestCase
                     };',
                 'php_version' => '8.0',
                 'issues_to_fix' => ['MissingReturnType', 'MissingClosureReturnType'],
+                'safe_types' => true,
+            ],
+            'addMissingReturnTypeAfterAParenthesisInACommentBeforeTheParams' => [
+                'input' => '<?php
+                    function foo /* (none) */ () {
+                        return rand() ? "a" : 1.5;
+                    }',
+                'output' => '<?php
+                    function foo /* (none) */ (): string|float {
+                        return rand() ? "a" : 1.5;
+                    }',
+                'php_version' => '8.0',
+                'issues_to_fix' => ['MissingReturnType'],
+                'safe_types' => true,
+            ],
+            'addMissingReturnTypeNextToAnUnknownAnnotation' => [
+                'input' => '<?php
+                    /**
+                     * @psalm-foo
+                     */
+                    function foo() {
+                        return new stdClass();
+                    }',
+                'output' => '<?php
+                    /**
+                     * @psalm-foo
+                     */
+                    function foo(): stdClass {
+                        return new stdClass();
+                    }',
+                'php_version' => '8.0',
+                'issues_to_fix' => ['MissingReturnType'],
                 'safe_types' => true,
             ],
             'staticPropertyFetch' => [

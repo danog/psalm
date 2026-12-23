@@ -83,8 +83,6 @@ use Psalm\Type\Union;
 use Throwable;
 use UnexpectedValueException;
 
-use function array_any;
-use function array_column;
 use function array_intersect_key;
 use function array_map;
 use function array_replace;
@@ -162,6 +160,8 @@ final class StatementsAnalyzer extends SourceAnalyzer
 
     private ?ParsedDocblock $parsed_docblock = null;
 
+    private ?Doc $parsed_doc_comment = null;
+
     /**
      * The code locations whose thrown exception of a class is a value of a template, by the templates
      * (name:defining entity)
@@ -202,19 +202,19 @@ final class StatementsAnalyzer extends SourceAnalyzer
     private ?VariableUseGraph $discarded_flow_graph = null;
 
     /**
-     * Locations of foreach values
+     * Where the value variables of the foreach loops are assigned
      *
      * Used to discern ordinary UnusedVariables from UnusedForeachValues
      *
-     * @var array<string, list<CodeLocation>>
+     * @var array<string, array<int, true>>
      * @psalm-internal Psalm\Internal\Analyzer
      */
-    public array $foreach_var_locations = [];
+    public array $foreach_var_positions = [];
 
     private int $depth = 0;
 
     /** The file scope the outermost statements are analysed in, which the blocks nested in them are analysed in too */
-    private ?Context $global_context = null;
+    public ?Context $global_context = null;
 
     /** Whether the analysis stopped at a statement: the ones after it, in the blocks around it too, aren't analysed */
     public bool $analysis_stopped = false;
@@ -418,7 +418,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
      *
      * @return array{int, int} added, removed
      */
-    public function getHandlerTaints(PhpParser\Node\Expr $expr, Context $context): array
+    public function getHandlerTaints(PhpParser\Node\ArrayItem|PhpParser\Node\Expr $expr, Context $context): array
     {
         $event_dispatcher = $this->codebase->config->eventDispatcher;
 
@@ -971,7 +971,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
      * @return list<PhpParser\Node\Stmt> the statements of the blocks of a statement
      * @psalm-capabilities read-props
      */
-    private static function getNestedStatements(PhpParser\Node\Stmt $stmt): array
+    public static function getNestedStatements(PhpParser\Node\Stmt $stmt): array
     {
         $blocks = match (true) {
             $stmt instanceof PhpParser\Node\Stmt\If_ => [$stmt, ...$stmt->elseifs, $stmt->else],
@@ -1430,6 +1430,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
         $traced_variables = [];
         $checked_types = [];
         $this->parsed_docblock = null;
+        $this->parsed_doc_comment = null;
 
         foreach (self::getComments($stmt) as $docblock) {
             if (!$docblock instanceof Doc) {
@@ -1475,13 +1476,15 @@ final class StatementsAnalyzer extends SourceAnalyzer
                 && !$stmt instanceof PhpParser\Node\Stmt\Foreach_
                 && !$stmt instanceof PhpParser\Node\Stmt\Return_
                 && !$stmt instanceof PhpParser\Node\Stmt\Property
+                && !(($stmt instanceof PhpParser\Node\Stmt\Global_ || $stmt instanceof PhpParser\Node\Stmt\Static_)
+                    && $docblock === $stmt->getDocComment())
             ) {
-                $var_comments = CommentAnalyzer::getVarComments(
-                    $docblock,
-                    $this,
-                    $stmt,
-                    $stmt instanceof PhpParser\Node\Stmt\ClassConst,
-                );
+                $var_comments = CommentAnalyzer::getVarComments($docblock, $this, $stmt);
+
+                if ($stmt instanceof PhpParser\Node\Stmt\ClassConst) {
+                    // only the last type counts
+                    $var_comments = array_slice($var_comments, -1);
+                }
 
                 foreach ($var_comments as $var_comment) {
                     AssignmentAnalyzer::assignTypeFromVarDocblock($this, $stmt, $var_comment, $context);
@@ -1593,7 +1596,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
         } elseif ($stmt instanceof PhpParser\Node\Stmt\Function_) {
             FunctionAnalyzer::analyzeStatement($this, $stmt, $context);
         } elseif ($stmt instanceof PhpParser\Node\Stmt\Expression) {
-            $result = ExpressionAnalyzer::analyze($this, $stmt->expr, $context, false, $global_context, $stmt);
+            $result = ExpressionAnalyzer::analyze($this, $stmt->expr, $context, false, $stmt);
 
             if ($result !== false && $stmt->expr instanceof PhpParser\Node\Expr\New_) {
                 $new_type = $this->node_data->getType($stmt->expr);
@@ -1701,6 +1704,8 @@ final class StatementsAnalyzer extends SourceAnalyzer
         PhpParser\Comment\Doc $docblock,
         PhpParser\Node\Stmt $stmt,
     ): void {
+        $this->parsed_doc_comment = $docblock;
+
         try {
             $this->parsed_docblock = DocComment::parsePreservingLength($docblock);
         } catch (DocblockParseException $e) {
@@ -1712,12 +1717,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
                 $this->getSuppressedIssues(),
             );
 
-            try {
-                $this->parsed_docblock = DocComment::parsePreservingLength($docblock, true);
-            } catch (DocblockParseException) {
-                // already reported above
-                $this->parsed_docblock = null;
-            }
+            $this->parsed_docblock = DocComment::parsePreservingLength($docblock, true);
         }
     }
 
@@ -1758,8 +1758,6 @@ final class StatementsAnalyzer extends SourceAnalyzer
         $function_storage = $source instanceof FunctionLikeAnalyzer ? $source->getFunctionLikeStorage($this) : null;
 
         $project_analyzer = $this->getProjectAnalyzer();
-
-        $unused_var_remover = new UnusedAssignmentRemover();
 
         if ($this->variable_use_graph
             && $codebase->config->limit_method_complexity
@@ -1818,11 +1816,7 @@ final class StatementsAnalyzer extends SourceAnalyzer
                 && !$this->isReadOutsideOfItsScope($var_id, $context)
                 && !$this->variable_use_graph->isVariableUsed($assignment_node)
             ) {
-                if (array_any(
-                    $this->foreach_var_locations[$var_id] ?? [],
-                    static fn(CodeLocation $location): bool
-                        => $location->raw_file_start === $original_location->raw_file_start,
-                )) {
+                if (isset($this->foreach_var_positions[$var_id][$original_location->raw_file_start])) {
                     $issue = new UnusedForeachValue(
                         $var_id . ' is never referenced or the value is not used',
                         $original_location,
@@ -1841,15 +1835,12 @@ final class StatementsAnalyzer extends SourceAnalyzer
                 if ($codebase->alter_code
                     && $issue instanceof UnusedVariable
                     && !$this->variable_use_graph->isStoredIntoArrayElement($assignment_node)
-                    && !$unused_var_remover->checkIfVarRemoved($var_id, $original_location)
                     && isset($project_analyzer->getIssuesToFix()['UnusedVariable'])
                     && !IssueBuffer::isSuppressed($issue, $suppressed_issues)
                 ) {
-                    $unused_var_remover->findUnusedAssignment(
+                    UnusedAssignmentRemover::removeAssignment(
                         $this->getCodebase(),
                         $stmts,
-                        array_column($this->unused_var_locations, 1, 0),
-                        $var_id,
                         $original_location,
                         fn(PhpParser\Node\Expr\Variable $var): bool => $this->isUsedWrite($var, $context),
                     );
@@ -1865,7 +1856,8 @@ final class StatementsAnalyzer extends SourceAnalyzer
     }
 
     /**
-     * Whether the value a write gives the variable is read afterwards, as for an assignment checked above
+     * Whether the value a write gives the variable is read afterwards, as for an assignment checked above, or stored
+     * into an array element, which would be left without it
      */
     private function isUsedWrite(PhpParser\Node\Expr\Variable $var, Context $context): bool
     {
@@ -1874,11 +1866,11 @@ final class StatementsAnalyzer extends SourceAnalyzer
         }
 
         $var_id = '$' . $var->name;
+        $assignment_node = DataFlowNode::getForAssignment($var_id, new CodeLocation($this->getSource(), $var));
 
         return $this->isReadOutsideOfItsScope($var_id, $context)
-            || $this->variable_use_graph->isVariableUsed(
-                DataFlowNode::getForAssignment($var_id, new CodeLocation($this->getSource(), $var)),
-            );
+            || $this->variable_use_graph->isVariableUsed($assignment_node)
+            || $this->variable_use_graph->isStoredIntoArrayElement($assignment_node);
     }
 
     /**
@@ -2142,6 +2134,10 @@ final class StatementsAnalyzer extends SourceAnalyzer
      */
     public function removeMixedAssignments(Context $context, string $var_id, bool $enclosing_loops = true): void
     {
+        if ($this->node_data->keepsMixedAssignments()) {
+            return;
+        }
+
         $first_appearance = $this->getFirstAppearance($var_id);
 
         if (!$first_appearance) {
@@ -2378,9 +2374,18 @@ final class StatementsAnalyzer extends SourceAnalyzer
         return $this->function_analyzers[$function_id] ?? null;
     }
 
-    public function getParsedDocblock(): ?ParsedDocblock
+    /**
+     * The parsed $doc_comment if it is the last docblock of the statement being analyzed, or null
+     *
+     * @psalm-mutation-free
+     */
+    public function getParsedDocblock(Doc $doc_comment): ?ParsedDocblock
     {
-        return $this->parsed_docblock;
+        // the parser gives an expression that starts a statement its own copy of the comments
+        return $this->parsed_doc_comment?->getStartFilePos() === $doc_comment->getStartFilePos()
+            && $this->parsed_doc_comment->getText() === $doc_comment->getText()
+            ? $this->parsed_docblock
+            : null;
     }
 
     /** @psalm-mutation-free */

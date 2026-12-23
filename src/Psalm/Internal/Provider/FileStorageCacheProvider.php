@@ -30,7 +30,7 @@ final class FileStorageCacheProvider
         $this->cache = new Cache(
             $config,
             self::FILE_STORAGE_CACHE_DIRECTORY,
-            self::getStorageCacheDependencies($config, $composerLock),
+            $mode === CacheMode::Memory ? [] : self::getStorageCacheDependencies($config, $composerLock),
             $mode,
         );
     }
@@ -67,6 +67,7 @@ final class FileStorageCacheProvider
         return [
             $composerLock,
             ...$config->getPluginCacheDependencies(),
+            ...$config->getPluginFileReads()->getCacheDependencies(),
             (int) $config->run_taint_analysis,
             ...Cache::hashFiles($dependent_files),
         ];
@@ -75,6 +76,12 @@ final class FileStorageCacheProvider
     public function consolidate(): void
     {
         $this->cache->consolidate();
+    }
+
+    /** @see Cache::isCold() */
+    public function isCold(): bool
+    {
+        return $this->cache->isCold();
     }
     
     public function writeToCache(FileStorage $storage, string $file_contents): void
