@@ -24,6 +24,7 @@ use Psalm\Internal\Analyzer\Statements\Expression\Call\StaticCallAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\ClassConstAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\Fetch\AtomicPropertyFetchAnalyzer;
 use Psalm\Internal\Codebase\CliOutput;
+use Psalm\Internal\Codebase\Methods;
 use Psalm\Internal\Codebase\PhpDeprecations;
 use Psalm\Internal\FileManipulation\FileManipulationBuffer;
 use Psalm\Internal\FileManipulation\PropertyDocblockManipulator;
@@ -41,6 +42,7 @@ use Psalm\Internal\Type\TemplateResult;
 use Psalm\Internal\Type\TemplateStandinTypeReplacer;
 use Psalm\Internal\Type\TypeExpander;
 use Psalm\Internal\Type\TypeParser;
+use Psalm\Internal\TypeVisitor\ContainsConditionalVisitor;
 use Psalm\Internal\TypeVisitor\LiteralValueGeneralizer;
 use Psalm\Internal\TypeVisitor\MissingTypeArgumentsChecker;
 use Psalm\Internal\TypeVisitor\TypeChecker;
@@ -98,6 +100,7 @@ use Psalm\Node\VirtualParam;
 use Psalm\Plugin\EventHandler\Event\AfterClassLikeAnalysisEvent;
 use Psalm\StatementsSource;
 use Psalm\Storage\Capabilities;
+use Psalm\Storage\ClassConstantStorage;
 use Psalm\Storage\ClassLikeStorage;
 use Psalm\Storage\FunctionLikeParameter;
 use Psalm\Storage\MethodStorage;
@@ -106,11 +109,13 @@ use Psalm\Storage\TemplateVariance;
 use Psalm\Type;
 use Psalm\Type\Atomic;
 use Psalm\Type\Atomic\TGenericObject;
+use Psalm\Type\Atomic\TInt;
 use Psalm\Type\Atomic\TIterable;
 use Psalm\Type\Atomic\TLiteralInt;
 use Psalm\Type\Atomic\TLiteralString;
 use Psalm\Type\Atomic\TNamedObject;
 use Psalm\Type\Atomic\TNull;
+use Psalm\Type\Atomic\TString;
 use Psalm\Type\Atomic\TTemplateParam;
 use Psalm\Type\Atomic\TVoid;
 use Psalm\Type\Union;
@@ -730,8 +735,6 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             // the type arguments of a trait used by another trait are written in that one
             if ($using_traits === []) {
                 $this->checkTemplateParams(
-                    $codebase,
-                    $storage,
                     $trait_storage,
                     new CodeLocation($this, $trait),
                     $storage->template_type_uses_count[strtolower($trait_storage->name)] ?? 0,
@@ -764,6 +767,23 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                         $storage->name,
                         fn() => $this->analyzeProperty($trait_analyzer, $trait_stmt, $class_context),
                     );
+                } elseif ($trait_stmt instanceof PhpParser\Node\Stmt\ClassConst) {
+                    // the attributes are those of every constant of the statement
+                    $first_const = $trait_stmt->consts[0] ?? null;
+                    $const_storage = $first_const !== null
+                        ? $trait_storage->constants[$first_const->name->name] ?? null
+                        : null;
+
+                    if ($const_storage !== null) {
+                        AttributesAnalyzer::analyze(
+                            $trait_analyzer,
+                            $class_context,
+                            $const_storage,
+                            $trait_stmt->attrGroups,
+                            Attribute::TARGET_CLASS_CONSTANT,
+                            self::getSuppressedIssuesOfMember($const_storage, $trait_storage, $storage, $this),
+                        );
+                    }
                 }
             }
 
@@ -1072,17 +1092,17 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
     }
 
     /**
-     * @param ClassLikeStorage $declaring_storage the class or trait that declares the property
+     * @param ClassLikeStorage $declaring_storage the class or trait that declares the member
      * @param ClassLikeStorage $storage the class analyzed
      * @return array<array-key, string>
      */
-    private static function getSuppressedIssuesOfProperty(
-        PropertyStorage $property_storage,
+    private static function getSuppressedIssuesOfMember(
+        PropertyStorage|ClassConstantStorage $member_storage,
         ClassLikeStorage $declaring_storage,
         ClassLikeStorage $storage,
         StatementsSource $statements_source,
     ): array {
-        $suppressed_issues = $property_storage->suppressed_issues + $declaring_storage->suppressed_issues;
+        $suppressed_issues = $member_storage->suppressed_issues + $declaring_storage->suppressed_issues;
         $class_suppressed_issues = $storage->suppressed_issues + $statements_source->getSuppressedIssues();
 
         if ($declaring_storage->location?->file_path === $storage->location?->file_path) {
@@ -1197,7 +1217,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
 
         IssueBuffer::maybeAdd(
             new OverriddenPropertyAccess($message, $location),
-            self::getSuppressedIssuesOfProperty(
+            self::getSuppressedIssuesOfMember(
                 $property_storage,
                 $property_class_storage,
                 $storage,
@@ -1269,7 +1289,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                         . ' is declared in a pure class and cannot be accessed',
                     $property_storage->location,
                 ),
-                self::getSuppressedIssuesOfProperty(
+                self::getSuppressedIssuesOfMember(
                     $property_storage,
                     $property_class_storage,
                     $storage,
@@ -1292,7 +1312,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                     $property_storage->location,
                     $property_class_name . '::$' . $property_name,
                 ),
-                self::getSuppressedIssuesOfProperty(
+                self::getSuppressedIssuesOfMember(
                     $property_storage,
                     $property_class_storage,
                     $storage,
@@ -1328,7 +1348,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                             'Property $' . $property_name . ' does not match any parent property',
                             $attribute->name_location,
                         ),
-                        self::getSuppressedIssuesOfProperty(
+                        self::getSuppressedIssuesOfMember(
                             $property_storage,
                             $property_class_storage,
                             $storage,
@@ -1398,7 +1418,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         }
 
         $access_issue_found = false;
-        $suppressed_issues = self::getSuppressedIssuesOfProperty(
+        $suppressed_issues = self::getSuppressedIssuesOfMember(
             $property_storage,
             $property_class_storage,
             $storage,
@@ -1691,7 +1711,6 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         string $property_name,
         string $property_class_name,
         string $fq_class_name,
-        ?string $parent_fq_class_name,
         Union $property_type,
         Union $fleshed_out_type,
         bool $appears_in_class,
@@ -1711,7 +1730,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         }
 
         $codebase = $statements_source->getCodebase();
-        $suppressed_issues = self::getSuppressedIssuesOfProperty(
+        $suppressed_issues = self::getSuppressedIssuesOfMember(
             $property_storage,
             $property_class_storage,
             $storage,
@@ -1720,16 +1739,13 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
 
         if (!$property_storage->inherited_type) {
             // expanding the type below replaces the class constants of an intersection, an offset access or
-            // a shape key; a property of a parent class is checked there, with its own constants. Only the
-            // shape keys of one of a trait are checked: its type is stored once for every class using it
+            // a shape key; a property of a parent class is checked there, with its own constants
             if ($property_class_storage === $storage || $property_class_storage->is_trait) {
                 TypeChecker::checkDeferredIntersections(
                     $property_type,
                     $statements_source,
                     $property_type_location,
                     $suppressed_issues,
-                    null,
-                    $property_class_storage !== $storage,
                 );
 
                 // the type of a promoted property is checked as that of the parameter
@@ -1770,13 +1786,13 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         if (!$property_storage->inherited_type) {
             $union_comparison_result = new TypeComparisonResult();
 
-            // `self` of a property of a trait is the class that uses it, as in the type compared with
-            $signature_type = TypeExpander::expandUnion(
+            $signature_type = AtomicPropertyFetchAnalyzer::expandSelfAndStatic(
                 $codebase,
                 $property_storage->signature_type,
+                $property_class_storage,
+                $fq_class_name . '::$' . $property_name,
                 $fq_class_name,
-                $fq_class_name,
-                $parent_fq_class_name,
+                $storage->final,
             );
 
             if (!UnionTypeComparator::isContainedBy(
@@ -1914,17 +1930,15 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             }
 
             $fleshed_out_type = !$property_type->isMixed()
-                ? TypeExpander::expandUnion(
+                ? AtomicPropertyFetchAnalyzer::expandSelfAndStatic(
                     $codebase,
                     $property_type,
-                    $fq_class_name,
+                    $property_class_storage,
+                    $appearing_property_id,
                     // `static` has the templates of `$this`
                     $property_storage->is_static
                         ? $fq_class_name
                         : self::getThisObjectType($storage, $fq_class_name, true),
-                    $parent_fq_class_name,
-                    true,
-                    false,
                     $storage->final,
                 )
                 : $property_type;
@@ -1973,7 +1987,6 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                     $property_name,
                     $property_class_name,
                     $fq_class_name,
-                    $parent_fq_class_name,
                     $property_type,
                     $fleshed_out_type,
                     $appears_in_class,
@@ -2103,6 +2116,9 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         return $this->properties_only_read_under_isset = IssetGuardedProperties::find($stmts);
     }
 
+    /**
+     * @psalm-capabilities read-props
+     */
     public static function hasStubbedUserlandConstructor(ClassLikeStorage $storage, Config $config): bool
     {
         $constructor = $storage->methods['__construct'] ?? null;
@@ -2872,6 +2888,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             }
 
             $trait_storage->trait_used = true;
+            $codebase->analyzer->used_traits[$fq_trait_name_lc] = true;
 
             if ($trait_storage->deprecated || $codebase->classlikes->isDeprecatedAlias($fq_trait_name)) {
                 IssueBuffer::maybeAdd(
@@ -3059,7 +3076,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                     $property_storage,
                     $stmt->attrGroups,
                     Attribute::TARGET_PROPERTY,
-                    self::getSuppressedIssuesOfProperty($property_storage, $class_storage, $this->storage, $this),
+                    self::getSuppressedIssuesOfMember($property_storage, $class_storage, $this->storage, $this),
                 );
             }
 
@@ -3147,7 +3164,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                 new CodeLocation($source, $prop->name),
                 $property_id,
             ),
-            self::getSuppressedIssuesOfProperty($property_storage, $class_storage, $this->storage, $this),
+            self::getSuppressedIssuesOfMember($property_storage, $class_storage, $this->storage, $this),
         );
     }
 
@@ -3186,7 +3203,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         $declaring_storage = $this->getCodebase()->classlike_storage_provider->get((string) $source->getFQCLN());
         $property_storage = $declaring_storage->properties[$property_name] ?? null;
         $added_suppressions = $property_storage === null ? [] : array_diff_key(
-            self::getSuppressedIssuesOfProperty($property_storage, $declaring_storage, $this->storage, $this),
+            self::getSuppressedIssuesOfMember($property_storage, $declaring_storage, $this->storage, $this),
             $source->getSuppressedIssues(),
         );
         $source->addSuppressedIssues($added_suppressions);
@@ -3626,6 +3643,16 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         string $original_fq_classlike_name,
         ?string $method_name,
     ): Union {
+        // the replacer below leaves the branches of a conditional type as they are
+        if ((new ContainsConditionalVisitor())->isIn($return_type)) {
+            $return_type = Methods::localizeType(
+                $codebase,
+                $return_type,
+                $original_fq_classlike_name,
+                $declaring_class_storage->name,
+            );
+        }
+
         $this_object_type = self::getThisObjectType(
             $declaring_class_storage,
             $original_fq_classlike_name,
@@ -3976,8 +4003,6 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             }
 
             $this->checkTemplateParams(
-                $codebase,
-                $storage,
                 $interface_storage,
                 $code_location,
                 $storage->template_type_implements_count[strtolower($interface_storage->name)] ?? 0,
@@ -4362,8 +4387,6 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             );
 
             $this->checkTemplateParams(
-                $codebase,
-                $storage,
                 $parent_class_storage,
                 $code_location,
                 $storage->template_type_extends_count[strtolower($parent_class_storage->name)] ?? 0,
@@ -4381,7 +4404,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
         $seen_values = [];
         foreach ($storage->enum_cases as $case_name => $case_storage) {
             try {
-                $case_value = $case_storage->resolveValue($this->getCodebase()->classlikes);
+                $case_value = $case_storage->resolveValueType($this->getCodebase()->classlikes);
             } catch (CircularReferenceException) {
                 IssueBuffer::maybeAdd(
                     new CircularReference(
@@ -4395,9 +4418,9 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
             }
 
             $value_type = match (true) {
-                $case_value instanceof TLiteralInt => 'int',
-                $case_value instanceof TLiteralString => 'string',
-                default => $case_storage->non_literal_value_type,
+                $case_value instanceof TInt => 'int',
+                $case_value instanceof TString => 'string',
+                default => null,
             };
 
             $message = null;
@@ -4423,7 +4446,7 @@ final class ClassAnalyzer extends ClassLikeAnalyzer
                 );
             }
 
-            if ($case_value !== null) {
+            if ($case_value instanceof TLiteralInt || $case_value instanceof TLiteralString) {
                 if (in_array($case_value->value, $seen_values, true)) {
                     IssueBuffer::maybeAdd(
                         new DuplicateEnumCaseValue(

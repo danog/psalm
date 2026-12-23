@@ -25,7 +25,9 @@ final class ClassLikeStorageCacheProvider
         $this->cache = new Cache(
             $config,
             'classlike_cache',
-            FileStorageCacheProvider::getStorageCacheDependencies($config, $composerLock),
+            $mode === CacheMode::Memory
+                ? []
+                : FileStorageCacheProvider::getStorageCacheDependencies($config, $composerLock),
             $mode,
         );
     }
@@ -33,6 +35,12 @@ final class ClassLikeStorageCacheProvider
     public function consolidate(): void
     {
         $this->cache->consolidate();
+    }
+
+    /** @see Cache::isCold() */
+    public function isCold(): bool
+    {
+        return $this->cache->isCold();
     }
 
     public function writeToCache(ClassLikeStorage $storage, string $file_path, string $file_contents): void

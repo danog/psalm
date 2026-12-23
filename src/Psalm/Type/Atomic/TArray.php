@@ -8,6 +8,7 @@ use Override;
 use Psalm\Codebase;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
 use Psalm\Internal\Type\TemplateResult;
+use Psalm\Internal\Type\TypeTokenizer;
 use Psalm\Storage\UnserializeMemoryUsageSuppressionTrait;
 use Psalm\Type\Atomic;
 use Psalm\Type\Union;
@@ -34,6 +35,13 @@ class TArray extends Atomic
     public string $value = 'array';
 
     /**
+     * The key the next append takes when unset() removed the last item of the array: see TKeyedArray::$next_key
+     *
+     * @internal
+     */
+    public int|false|null $next_key = null;
+
+    /**
      * Constructs a new instance of a generic type
      *
      * @param array{Union, Union} $type_params
@@ -51,6 +59,44 @@ class TArray extends Atomic
     public function getKey(bool $include_extra = true): string
     {
         return 'array';
+    }
+
+    /**
+     * @param  array<lowercase-string, string> $aliased_classes
+     */
+    #[Override]
+    public function toNamespacedString(
+        ?string $namespace,
+        array $aliased_classes,
+        ?string $this_class,
+        bool $use_phpdoc_format,
+    ): string {
+        [$key_type, $value_type] = $this->type_params;
+
+        if ($use_phpdoc_format) {
+            if ($value_type->isMixed() || $value_type->isNever()) {
+                return 'array';
+            }
+
+            $value_type_string = $value_type->toNamespacedString($namespace, $aliased_classes, $this_class, true);
+
+            // `[]` binds tighter than `|` and `&`: `(A&B)[]`, not `A&B[]`
+            return TypeTokenizer::hasTopLevelOperator($value_type_string, '|&')
+                ? '(' . $value_type_string . ')[]'
+                : $value_type_string . '[]';
+        }
+
+        // the key is left out when nothing is known of it, and so is the value then
+        if ($key_type->isArrayKey() && $value_type->isMixed()) {
+            return $this->value;
+        }
+
+        return $this->value . self::formatTypeParams(
+            $key_type->isArrayKey() ? [$value_type] : $this->type_params,
+            [],
+            static fn(Union $type_param): string =>
+                $type_param->toNamespacedString($namespace, $aliased_classes, $this_class, false),
+        );
     }
 
     /**
@@ -87,6 +133,10 @@ class TArray extends Atomic
             return false;
         }
 
+        if ($this->next_key !== $other_type->next_key) {
+            return false;
+        }
+
         foreach ($this->type_params as $i => $type_param) {
             if (!$type_param->equals($other_type->type_params[$i], $ensure_source_equality, false)) {
                 return false;
@@ -94,6 +144,46 @@ class TArray extends Atomic
         }
 
         return true;
+    }
+
+    /**
+     * @param array{Union, Union} $type_params
+     * @return static
+     */
+    public function setTypeParams(array $type_params): self
+    {
+        if ($this->type_params === $type_params) {
+            return $this;
+        }
+        $cloned = clone $this;
+        $cloned->type_params = $type_params;
+        return $cloned->setNextKey($cloned->next_key);
+    }
+
+    /**
+     * @internal
+     */
+    public function setNextKey(int|false|null $next_key): static
+    {
+        if (!$this->isEmptyArray() || $next_key === 0) {
+            $next_key = null;
+        }
+        if ($next_key === $this->next_key) {
+            return $this;
+        }
+        $cloned = clone $this;
+        $cloned->next_key = $next_key;
+        return $cloned;
+    }
+
+    /**
+     * The key the next append to the array takes, false when it isn't known
+     *
+     * @internal
+     */
+    public function getNextKey(): int|false
+    {
+        return $this->next_key ?? ($this->isEmptyArray() ? 0 : false);
     }
 
     /**
@@ -110,6 +200,7 @@ class TArray extends Atomic
             || $this->from_docblock !== $other->from_docblock
             || $this->from_type_variable !== $other->from_type_variable
             || $this->value !== $other->value
+            || $this->next_key !== $other->next_key
         ) {
             return false;
         }

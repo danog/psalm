@@ -103,7 +103,7 @@ trait HasIntersectionTrait
     /**
      * @param  array<lowercase-string, string> $aliased_classes
      */
-    private function getNamespacedIntersectionTypes(
+    protected function getNamespacedIntersectionTypes(
         ?string $namespace,
         array $aliased_classes,
         ?string $this_class,
@@ -189,7 +189,7 @@ trait HasIntersectionTrait
             if ($extra_type instanceof TTemplateParam
                 && isset($template_result->lower_bounds[$extra_type->param_name][$extra_type->defining_class])
             ) {
-                $template_type = TemplateStandinTypeReplacer::getMostSpecificTypeFromBounds(
+                $template_type = TemplateStandinTypeReplacer::getReadTypeFromBounds(
                     $template_result->lower_bounds[$extra_type->param_name][$extra_type->defining_class],
                     $codebase,
                 );

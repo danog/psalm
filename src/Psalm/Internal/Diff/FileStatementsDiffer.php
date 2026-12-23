@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Psalm\Internal\Diff;
 
 use PhpParser;
+use Psalm\Internal\Analyzer\Statements\Expression\Fetch\ConstFetchAnalyzer;
 use Psalm\Internal\Codebase\CodeUseGraph;
 
 use function array_diff_assoc;
@@ -64,7 +65,6 @@ final class FileStatementsDiffer extends AstDiffer
             $changed_imports_regex,
         );
 
-        $diff_map = [];
         $a_declarations = self::getDeclarationStatementMap($a);
         $b_declarations = self::getDeclarationStatementMap($b);
 
@@ -76,7 +76,6 @@ final class FileStatementsDiffer extends AstDiffer
                 string $b_code,
                 bool &$body_change = false,
             ) use (
-                &$diff_map,
                 $a_declarations,
                 $b_declarations,
             ): bool {
@@ -84,14 +83,15 @@ final class FileStatementsDiffer extends AstDiffer
                     return false;
                 }
 
-                if (isset($a_declarations[spl_object_id($a)])
-                    && isset($b_declarations[spl_object_id($b)])
+                if ($a instanceof PhpParser\Node\Stmt\Use_
+                    || $a instanceof PhpParser\Node\Stmt\GroupUse
+                    || (isset($a_declarations[spl_object_id($a)]) && isset($b_declarations[spl_object_id($b)]))
                 ) {
                     return self::getStatementCode($a, $a_code) === self::getStatementCode($b, $b_code);
                 }
 
                 if ($a instanceof PhpParser\Node\Stmt\Function_) {
-                    return ClassStatementsDiffer::isSameMember($a, $b, $a_code, $b_code, $body_change, $diff_map);
+                    return ClassStatementsDiffer::isSameMember($a, $b, $a_code, $b_code, $body_change);
                 }
 
                 if (($a instanceof PhpParser\Node\Stmt\Namespace_ && $b instanceof PhpParser\Node\Stmt\Namespace_)
@@ -100,25 +100,6 @@ final class FileStatementsDiffer extends AstDiffer
                     || ($a instanceof PhpParser\Node\Stmt\Trait_ && $b instanceof PhpParser\Node\Stmt\Trait_)
                 ) {
                     return (string)$a->name === (string)$b->name;
-                }
-
-                if (($a instanceof PhpParser\Node\Stmt\Use_
-                        && $b instanceof PhpParser\Node\Stmt\Use_)
-                    || ($a instanceof PhpParser\Node\Stmt\GroupUse
-                        && $b instanceof PhpParser\Node\Stmt\GroupUse)
-                ) {
-                    $a_start = (int)$a->getAttribute('startFilePos');
-                    $a_end = (int)$a->getAttribute('endFilePos');
-
-                    $b_start = (int)$b->getAttribute('startFilePos');
-                    $b_end = (int)$b->getAttribute('endFilePos');
-
-                    $a_size = $a_end - $a_start;
-                    $b_size = $b_end - $b_start;
-
-                    if (substr($a_code, $a_start, $a_size) === substr($b_code, $b_start, $b_size)) {
-                        return true;
-                    }
                 }
 
                 return false;
@@ -134,6 +115,7 @@ final class FileStatementsDiffer extends AstDiffer
         $keep = [];
         $keep_signature = [];
         $add_or_delete = [];
+        $diff_map = [];
         $deletion_ranges = [];
 
         foreach ($diff as $diff_elem) {
@@ -298,7 +280,7 @@ final class FileStatementsDiffer extends AstDiffer
             $signature_uses_changed_import || $body_changed ? [] : $function_ids,
             !$signature_uses_changed_import && $body_changed ? $function_ids : [],
             $changed_ids,
-            [],
+            $body_changed ? [] : [ClassStatementsDiffer::getShift($a, $b)],
             // if the body changed, it is analysed again, and what the old one reported is not in the range of the
             // new one if the body got shorter
             [self::getRange($a)],
@@ -325,7 +307,7 @@ final class FileStatementsDiffer extends AstDiffer
         // not a variable, a member or a part of a qualified name
         return $aliases === []
             ? null
-            : '/(?<![\\\\$\w\x80-\xff])(?:' . implode('|', $aliases) . ')(?![\w\x80-\xff])/i';
+            : '/(?<![\\\\$\w\x80-\xff]|->|::)(?:' . implode('|', $aliases) . ')(?![\w\x80-\xff])/i';
     }
 
     /**
@@ -543,6 +525,7 @@ final class FileStatementsDiffer extends AstDiffer
     {
         if (!$call->name instanceof PhpParser\Node\Name
             || $call->name->toLowerString() !== 'define'
+            || $call->isFirstClassCallable()
         ) {
             return null;
         }
@@ -565,22 +548,7 @@ final class FileStatementsDiffer extends AstDiffer
 
         $const_name = $name_value->value;
 
-        // the same names ConstFetchAnalyzer::getConstName() tracks
-        if (preg_match(
-            '/^\\\\?[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*(?:\\\\[a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)*$/D',
-            $const_name,
-        ) !== 1) {
-            return null;
-        }
-
-        return $const_name;
-    }
-
-    private static function getStatementCode(PhpParser\Node $node, string $code): string
-    {
-        [$start, $end] = self::getRange($node);
-
-        return substr($code, $start, $end - $start + 1);
+        return ConstFetchAnalyzer::isTrackedConstName($const_name) ? $const_name : null;
     }
 
     /**
