@@ -17,6 +17,7 @@ use Psalm\Internal\Analyzer\FunctionLikeAnalyzer;
 use Psalm\Internal\Analyzer\InheritedMethodTaints;
 use Psalm\Internal\Analyzer\IssueData;
 use Psalm\Internal\Analyzer\ProjectAnalyzer;
+use Psalm\Internal\Analyzer\Statements\Expression\BinaryOp\CoalesceAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\NullsafeAnalyzer;
 use Psalm\Internal\Crash\CrashContext;
 use Psalm\Internal\Diff\FileStatementsDiffer;
@@ -1348,6 +1349,9 @@ final class Analyzer
         return array_intersect_key($this->mixed_counts, $this->files_to_analyze);
     }
 
+    /**
+     * @psalm-capabilities read-props|write-this-props|write-refs
+     */
     public function addNodeType(
         string $file_path,
         PhpParser\Node $node,
@@ -1390,6 +1394,7 @@ final class Analyzer
     /**
      * @param string $reference The symbol name for the reference.
      *                          Prepend with an asterisk (*) to signify a reference that doesn't exist.
+     * @psalm-capabilities read-props|write-this-props|write-refs
      */
     public function addNodeReference(string $file_path, PhpParser\Node $node, string $reference): void
     {
@@ -1975,6 +1980,7 @@ final class Analyzer
         $file_analyzer->context = null;
         $file_analyzer->clearSourceBeforeDestruction();
         unset($file_analyzer);
+        CoalesceAnalyzer::clearOperands();
         NullsafeAnalyzer::clearReceivers();
 
         // the statements and contents of the file are only needed again by the few analyses of other files that look

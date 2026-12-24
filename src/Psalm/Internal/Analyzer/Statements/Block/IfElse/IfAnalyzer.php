@@ -131,9 +131,10 @@ final class IfAnalyzer
             !$stmt->getAttribute('switchFallthrough'),
         );
 
+        $changed_var_ids = [];
+
         // if the if has an || in the conditional, we cannot easily reason about it
         if ($reconcilable_if_types) {
-            $changed_var_ids = [];
             $types_before = $if_context->vars_in_scope;
 
             [$if_context->vars_in_scope, $if_context->references_in_scope] = Reconciler::reconcileKeyedTypes(
@@ -170,8 +171,6 @@ final class IfAnalyzer
                     $reconcilable_if_types,
                 );
             }
-
-            $if_scope->if_cond_changed_var_ids = $changed_var_ids;
         }
 
         $outer_context->vars_possibly_in_scope =
@@ -243,7 +242,7 @@ final class IfAnalyzer
                 $outer_context,
                 array_merge($new_assigned_var_ids, $if_conditional_scope->assigned_in_conditional_var_ids),
                 $new_possibly_assigned_var_ids,
-                $if_scope->if_cond_changed_var_ids,
+                $changed_var_ids,
                 assigned_in_conditional_var_ids: $if_conditional_scope->assigned_in_conditional_var_ids,
                 branch_nodes: $stmt->stmts,
             );
@@ -264,16 +263,20 @@ final class IfAnalyzer
             $if_scope->post_leaving_if_context?->addConstantsOf($outer_context);
 
             // If we're assigning inside
-            if ($if_conditional_scope->assigned_in_conditional_var_ids
-                && $if_scope->post_leaving_if_context
-            ) {
+            if ($if_scope->post_leaving_if_context) {
                 self::addConditionallyAssignedVarsToContext(
                     $statements_analyzer,
                     $stmt->cond,
                     $if_scope->post_leaving_if_context,
                     $outer_context,
-                    $if_conditional_scope->assigned_in_conditional_var_ids,
-                    false,
+                    // the variables only some paths through the condition assign may have changed too
+                    FormulaGenerator::getAssignedVarIds(
+                        $stmt->cond,
+                        $outer_context->self,
+                        $statements_analyzer->node_data,
+                    ) + $if_conditional_scope->assigned_in_conditional_var_ids,
+                    // nothing else narrows what the condition tested when it assigns no variable for sure
+                    !array_filter($if_conditional_scope->assigned_in_conditional_var_ids),
                 );
             }
         }
@@ -461,7 +464,7 @@ final class IfAnalyzer
      * Gives $post_if_context the types that the variables the condition assigns have where it has $cond_result: every
      * expression that ran there is asserted in turn, from the context before the condition
      *
-     * @param array<string, int> $assigned_in_conditional_var_ids
+     * @param array<string, int|true> $assigned_in_conditional_var_ids
      * @param bool $keeps_mixed_assignments see NodeDataProvider::startTrial()
      */
     public static function addConditionallyAssignedVarsToContext(
@@ -583,6 +586,11 @@ final class IfAnalyzer
             $branch_writes,
         );
 
+        // the branches after the condition of an elseif have what it assigned
+        foreach ($if_scope->elseif_cond_assigned_var_ids as $var_id => $_) {
+            $possibly_assigned_var_ids[$var_id] = true;
+        }
+
         $possibly_redefined_vars = $redefined_vars;
 
         foreach ($possibly_assigned_var_ids as $var_id => $_) {
@@ -602,11 +610,12 @@ final class IfAnalyzer
         }
 
         foreach ($possibly_redefined_vars as $var_id => $type) {
-            // what the condition of an elseif assigned is a new value, not a narrowed one from before the if
+            // the type from before the if has the values of a type that is only narrowed, unless the update of the if
+            // removed them
             if (!isset($possibly_assigned_var_ids[$var_id])
                 && !isset($assigned_in_conditional_var_ids[$var_id])
                 && isset($newly_reconciled_var_ids[$var_id])
-                && !isset($if_scope->elseif_cond_assigned_var_ids[$var_id])
+                && !isset($if_scope->updated_vars[$var_id])
             ) {
                 unset($possibly_redefined_vars[$var_id]);
             } elseif (isset($outer_context->vars_in_scope[$var_id])
