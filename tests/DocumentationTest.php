@@ -393,6 +393,10 @@ final class DocumentationTest extends TestCase
                     $ignored_issues = ['MixedAssignment'];
                     break;
 
+                case 'NoValueGivenDocblockType':
+                    $ignored_issues = ['DocblockTypeContradiction'];
+                    break;
+
                 case 'ParadoxicalCondition':
                     $ignored_issues = ['MissingParamType'];
                     break;
@@ -593,7 +597,7 @@ final class DocumentationTest extends TestCase
 
         $dir_contents = scandir($issues_dir);
         assert($dir_contents !== false);
-        $issue_files = array_filter(array_map(function (string $issue_file) {
+        $issue_files = array_filter(array_map(function (string $issue_file): false|string {
             if ($issue_file === "." || $issue_file === "..") {
                 return false;
             }

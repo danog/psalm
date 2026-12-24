@@ -404,7 +404,7 @@ final class FileReferenceTest extends TestCase
             ],
             // the populator never writes a cycle; the walk must still stop
             'pointerCycle' => [
-                static fn(ClassLikeStorageProvider $provider) => $provider->get('B')->inherited_method_sources['m'] = 'c',
+                static fn(ClassLikeStorageProvider $provider): string => $provider->get('B')->inherited_method_sources['m'] = 'c',
                 [
                     'func c::m' => ['func caller::f' => true],
                     'func b::m' => ['func caller::f' => true],
@@ -624,6 +624,25 @@ final class FileReferenceTest extends TestCase
 
         self::assertSame(['/b.php', '/c.php'], $provider->getFilesInheritingFromFile($file_path));
         self::assertSame(['/b.php', '/c.php'], $provider->getFilesReferencingFile($file_path));
+    }
+
+    public function testUpdatingInheritingFilesRecordsTheirNames(): void
+    {
+        $codebase = $this->project_analyzer->getCodebase();
+        $file_path = self::$src_dir_path . 'a.php';
+        $this->file_provider->registerFile($file_path, '<?php class A {}');
+        $codebase->addFilesToAnalyze([$file_path => $file_path]);
+        $codebase->scanFiles();
+
+        $provider = $codebase->file_reference_provider;
+
+        $provider->addFileInheritanceToClass('/b.php', 'a');
+        $provider->updateInheritingFiles($codebase, [$file_path => true]);
+
+        $provider->addFileInheritanceToClass('/c.php', 'a');
+        $provider->updateInheritingFiles($codebase, [$file_path => true]);
+
+        self::assertSame(['/b.php', '/c.php'], $provider->getFilesInheritingFromFile($file_path));
     }
 
     public function testFileOfAClassInheritsFromTheClassesItsMixinLookupReaches(): void

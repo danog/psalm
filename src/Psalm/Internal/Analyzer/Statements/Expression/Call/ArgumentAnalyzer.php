@@ -48,11 +48,13 @@ use Psalm\Issue\InvalidLiteralArgument;
 use Psalm\Issue\MixedArgument;
 use Psalm\Issue\NamedArgumentNotAllowed;
 use Psalm\Issue\NoValue;
+use Psalm\Issue\NoValueGivenDocblockType;
 use Psalm\Issue\ParentNotFound;
 use Psalm\Issue\PositionalArgumentNotAllowed;
 use Psalm\Issue\PossiblyInvalidArgument;
 use Psalm\IssueBuffer;
 use Psalm\Node\VirtualArg;
+use Psalm\Node\VirtualNode;
 use Psalm\Plugin\EventHandler\Event\AddRemoveCallTaintsEvent;
 use Psalm\Storage\FunctionLikeParameter;
 use Psalm\Storage\FunctionLikeStorage;
@@ -639,9 +641,9 @@ final class ArgumentAnalyzer
         }
 
         // bypass verifying argument types when collecting initialisations,
-        // because the argument locations are not reliable (file names normally differ)
+        // because the locations of the arguments Psalm makes up are not reliable (file names normally differ)
         // See https://github.com/vimeo/psalm/issues/5662
-        if ($arg instanceof VirtualArg
+        if ($arg->value instanceof VirtualNode
             && $context->collect_initializations
         ) {
             return;
@@ -1268,32 +1270,6 @@ final class ArgumentAnalyzer
     }
 
     /**
-     * Whether `$method_name` is private to the class the code is in and `$class_name` is a subclass of it: PHP
-     * resolves a callable of it from that class, whatever subclass the object is (as in a constructor that is
-     * analysed again for a subclass)
-     *
-     * @psalm-capabilities read-props
-     */
-    private static function isPrivateMethodOfScope(
-        Codebase $codebase,
-        string $class_name,
-        string $method_name,
-        ?string $scope_class,
-    ): bool {
-        if ($scope_class === null
-            || strtolower($class_name) === strtolower($scope_class)
-            || !$codebase->classlike_storage_provider->has($class_name)
-            || !isset($codebase->classlike_storage_provider->get($class_name)->parent_classes[strtolower($scope_class)])
-        ) {
-            return false;
-        }
-
-        $method = $codebase->classlike_storage_provider->get($scope_class)->methods[strtolower($method_name)] ?? null;
-
-        return $method !== null && $method->visibility === ClassLikeAnalyzer::VISIBILITY_PRIVATE;
-    }
-
-    /**
      * The rest of a param that may be callable, which a value that isn't callable may fit
      *
      * @psalm-pure
@@ -1323,8 +1299,7 @@ final class ArgumentAnalyzer
             || !$pair->properties[1]->isSingleStringLiteral()
             || !$pair->properties[0]->isSingleAtomic()
             || !($receiver = $pair->properties[0]->getSingleAtomic()) instanceof TNamedObject
-            || !self::isPrivateMethodOfScope(
-                $codebase,
+            || !$codebase->methods->isPrivateMethodOfScope(
                 $receiver->value,
                 $pair->properties[1]->getSingleStringLiteral()->value,
                 $scope_class,
@@ -1511,10 +1486,15 @@ final class ArgumentAnalyzer
 
         if ($input_type->isNever()) {
             if (!IssueBuffer::accepts(
-                new NoValue(
-                    'All possible types for this argument were invalidated - This may be dead code',
-                    $arg_location,
-                ),
+                $input_type->kind_from_docblock
+                    ? new NoValueGivenDocblockType(
+                        'The docblock types leave no possible value for this argument',
+                        $arg_location,
+                    )
+                    : new NoValue(
+                        'All possible types for this argument were invalidated - This may be dead code',
+                        $arg_location,
+                    ),
                 $statements_analyzer->getSuppressedIssues(),
             )) {
                 // if the error is suppressed, do not treat it as exited anymore
@@ -1589,20 +1569,23 @@ final class ArgumentAnalyzer
         // the callable form of an argument is only used to check it: the variable keeps its own type
         $variable_input_type = $input_type;
 
-        if ($param_type->hasCallableType() && $param_type->isSingleAtomic()) {
+        $param_callable_type = match (true) {
+            $param_type->hasCallableType() && $param_type->isSingleAtomic() => $param_type->getSingleAtomic(),
+            // its callback may also be null since PHP 8
+            $cased_method_id !== null && strtolower($cased_method_id) === 'array_filter'
+                => array_values($param_type->getCallableTypes())[0] ?? null,
+            default => null,
+        };
+
+        if ($param_callable_type !== null) {
             // we do this replacement early because later we don't have access to the
             // $statements_analyzer, which is necessary to understand string function names
             $input_type = $input_type->getBuilder();
             foreach ($input_type->getAtomicTypes() as $key => $atomic_type) {
-                $container_callable_type = $param_type->getSingleAtomic();
-                $container_callable_type = $container_callable_type instanceof TCallable
-                    ? $container_callable_type
-                    : null;
-
                 $candidate_callable = CallableTypeComparator::getCallableFromAtomic(
                     $codebase,
                     $atomic_type,
-                    $container_callable_type,
+                    $param_callable_type instanceof TCallable ? $param_callable_type : null,
                     $statements_analyzer,
                     $context,
                     true,
@@ -1612,17 +1595,26 @@ final class ArgumentAnalyzer
                     $potential_method_id = null;
 
                     if ($atomic_type instanceof TKeyedArray) {
-                        $potential_method_id = CallableTypeComparator::getCallableMethodIdFromTKeyedArray(
-                            $atomic_type,
-                            $codebase,
-                            $context->calling_method_id,
-                            $statements_analyzer->getFilePath(),
-                        );
+                        $all_valid = true;
 
-                        // if we had an array callable, mark it as used now, since it's not possible later
-                        if ($potential_method_id instanceof MethodIdentifier) {
+                        $pairs = CallableTypeComparator::expandUnionBoundClassStringPair($atomic_type)
+                            ?? [$atomic_type];
+
+                        foreach ($pairs as $pair) {
+                            $pair_method_id = CallableTypeComparator::getCallableMethodIdFromTKeyedArray(
+                                $pair,
+                                $codebase,
+                                $context->calling_method_id,
+                                $statements_analyzer->getFilePath(),
+                            );
+
+                            // if we had an array callable, mark it as used now, since it's not possible later
+                            if (!$pair_method_id instanceof MethodIdentifier) {
+                                continue;
+                            }
+
                             $codebase->methodExists(
-                                $potential_method_id,
+                                $pair_method_id,
                                 $context->calling_method_id,
                                 $arg_location,
                                 $statements_analyzer,
@@ -1630,6 +1622,24 @@ final class ArgumentAnalyzer
                                 true,
                                 $context->insideUse(),
                             );
+
+                            if (!self::verifyCallableInContext(
+                                $pair_method_id,
+                                $cased_method_id,
+                                $method_id,
+                                $pair,
+                                $argument_offset,
+                                $arg_location,
+                                $context,
+                                $statements_analyzer,
+                            )) {
+                                $all_valid = false;
+                                break;
+                            }
+                        }
+
+                        if (!$all_valid) {
+                            continue;
                         }
                     } elseif ($atomic_type instanceof TLiteralString) {
                         $potential_method_id = CallableStringResolver::getId($codebase, $atomic_type->value);
@@ -1651,7 +1661,7 @@ final class ArgumentAnalyzer
                     }
 
                     // only a closure is a Closure: an invokable object, a function name or an array is not
-                    $replaces = !$param_type->getSingleAtomic() instanceof TClosure
+                    $replaces = !$param_callable_type instanceof TClosure
                         || ($atomic_type instanceof TNamedObject && $atomic_type->value === 'Closure');
 
                     if ($replaces) {
@@ -1789,13 +1799,40 @@ final class ArgumentAnalyzer
 
             foreach ($callable_input_type->getAtomicTypes() as $input_type_part) {
                 if ($input_type_part instanceof TKeyedArray) {
-                    $potential_method_id = CallableTypeComparator::getCallableMethodIdFromTKeyedArray(
-                        $input_type_part,
-                        $codebase,
-                        $context->calling_method_id,
-                        $statements_analyzer->getFilePath(),
-                    );
-                    $is_relative = self::isRelativeCallableArray($input_type_part);
+                    $pairs = CallableTypeComparator::expandUnionBoundClassStringPair($input_type_part)
+                        ?? [$input_type_part];
+
+                    foreach ($pairs as $pair) {
+                        $potential_method_id = CallableTypeComparator::getCallableMethodIdFromTKeyedArray(
+                            $pair,
+                            $codebase,
+                            $context->calling_method_id,
+                            $statements_analyzer->getFilePath(),
+                        );
+
+                        if (!$fits_the_rest && self::isRelativeCallableArray($pair)) {
+                            self::reportRelativeCallable($statements_analyzer, $arg_location);
+                        }
+
+                        if ($potential_method_id instanceof MethodIdentifier) {
+                            if (!$fits_the_rest && !self::verifyCallableInContext(
+                                $potential_method_id,
+                                $cased_method_id,
+                                $method_id,
+                                $pair,
+                                $argument_offset,
+                                $arg_location,
+                                $context,
+                                $statements_analyzer,
+                            )) {
+                                break;
+                            }
+
+                            $potential_method_ids[] = $potential_method_id;
+                        }
+                    }
+
+                    continue;
                 } elseif ($input_type_part instanceof TLiteralString && !$fits_the_rest) {
                     $potential_method_id = CallableStringResolver::getId($codebase, $input_type_part->value);
                     $is_relative = $potential_method_id instanceof MethodIdentifier
@@ -1808,12 +1845,12 @@ final class ArgumentAnalyzer
                     continue;
                 }
 
-                if ($is_relative && !$fits_the_rest) {
+                if ($is_relative) {
                     self::reportRelativeCallable($statements_analyzer, $arg_location);
                 }
 
                 if ($potential_method_id instanceof MethodIdentifier
-                    && ($fits_the_rest || self::verifyCallableInContext(
+                    && self::verifyCallableInContext(
                         $potential_method_id,
                         $cased_method_id,
                         $method_id,
@@ -1822,7 +1859,7 @@ final class ArgumentAnalyzer
                         $arg_location,
                         $context,
                         $statements_analyzer,
-                    ))
+                    )
                 ) {
                     $potential_method_ids[] = $potential_method_id;
                 }
@@ -1868,18 +1905,19 @@ final class ArgumentAnalyzer
             return;
         }
 
+        self::verifyNamesGiven(
+            $statements_analyzer,
+            $param_type,
+            $arg_location,
+            $input_expr,
+            $variable_input_type,
+            $context,
+        );
+
         if ($input_expr instanceof PhpParser\Node\Scalar\String_
             || $input_expr instanceof PhpParser\Node\Expr\Array_
             || $input_expr instanceof PhpParser\Node\Expr\BinaryOp\Concat
         ) {
-            self::verifyExplicitParam(
-                $statements_analyzer,
-                $param_type,
-                $arg_location,
-                $input_expr,
-                $context,
-            );
-
             return;
         }
 
@@ -2086,13 +2124,15 @@ final class ArgumentAnalyzer
     }
 
     /**
-     * @param PhpParser\Node\Scalar\String_|PhpParser\Node\Expr\Array_|PhpParser\Node\Expr\BinaryOp\Concat $input_expr
+     * Checks that the classes an argument written in the call names exist, and the functions and methods a callable
+     * argument names, written there or held by a variable
      */
-    private static function verifyExplicitParam(
+    private static function verifyNamesGiven(
         StatementsAnalyzer $statements_analyzer,
         Union $param_type,
         CodeLocation $arg_location,
         PhpParser\Node\Expr $input_expr,
+        Union $input_type,
         Context $context,
     ): void {
         $codebase = $statements_analyzer->codebase;
@@ -2160,14 +2200,17 @@ final class ArgumentAnalyzer
                 }
 
                 if (!$can_be_callable_like_array) {
-                    $function_ids = CallAnalyzer::getFunctionIdsFromCallableArg(
+                    $function_ids = CallAnalyzer::getFunctionIdsFromCallable(
                         $statements_analyzer,
                         $input_expr,
+                        $input_type,
                     );
 
                     foreach ($function_ids as $function_id) {
                         if (str_contains($function_id, '::')) {
-                            if ($function_id[0] === '$') {
+                            $is_instance = $function_id[0] === '$';
+
+                            if ($is_instance) {
                                 $function_id = substr($function_id, 1);
                             }
 
@@ -2178,32 +2221,28 @@ final class ArgumentAnalyzer
                             foreach ($function_id_parts as $function_id_part) {
                                 [$callable_fq_class_name, $method_name] = explode('::', $function_id_part);
 
-                                switch ($callable_fq_class_name) {
-                                    case 'self':
-                                    case 'static':
-                                    case 'parent':
-                                        $container_class = $statements_analyzer->getFQCLN();
+                                $class_in_scope = CallableStringResolver::getClassInScope(
+                                    $codebase,
+                                    $callable_fq_class_name,
+                                    $context->self,
+                                );
 
-                                        if ($callable_fq_class_name === 'parent') {
-                                            $container_class = $statements_analyzer->getParentFQCLN();
-                                            if ($container_class === null) {
-                                                IssueBuffer::accepts(
-                                                    new ParentNotFound(
-                                                        'Cannot call method on parent'
-                                                        . ' as this class does not extend another',
-                                                        $arg_location,
-                                                    ),
-                                                    $statements_analyzer->getSuppressedIssues(),
-                                                );
-                                            }
-                                        }
+                                if ($class_in_scope === null) {
+                                    if (strtolower($callable_fq_class_name) === 'parent') {
+                                        IssueBuffer::accepts(
+                                            new ParentNotFound(
+                                                'Cannot call method on parent'
+                                                . ' as this class does not extend another',
+                                                $arg_location,
+                                            ),
+                                            $statements_analyzer->getSuppressedIssues(),
+                                        );
+                                    }
 
-                                        if (!$container_class) {
-                                            continue 2;
-                                        }
-
-                                        $callable_fq_class_name = $container_class;
+                                    continue;
                                 }
+
+                                $callable_fq_class_name = $class_in_scope;
 
                                 if (ClassLikeAnalyzer::checkFullyQualifiedClassLikeName(
                                     $statements_analyzer,
@@ -2237,8 +2276,9 @@ final class ArgumentAnalyzer
 
                                 if (!$codebase->methodExists($function_id_part, with_pseudo: true)
                                     && !$codebase->methodExists($call_method_id)
-                                    && !self::isPrivateMethodOfScope(
-                                        $codebase,
+                                    && ($is_instance
+                                        || !self::isMagicStaticMethod($codebase, $function_id_part))
+                                    && !$codebase->methods->isPrivateMethodOfScope(
                                         $callable_fq_class_name,
                                         $method_name,
                                         $context->self,
@@ -2253,6 +2293,9 @@ final class ArgumentAnalyzer
                                 && count($non_existent_method_ids) === count($function_id_parts)
                                 && !$param_type->hasString()
                                 && !$param_type->hasArray()
+                                // is_callable() and method_exists() may guard the callable a variable holds
+                                && ($context->check_methods
+                                    || CallAnalyzer::getFunctionIdsFromCallableArg($statements_analyzer, $input_expr))
                             ) {
                                 if (MethodAnalyzer::checkMethodExists(
                                     $codebase,
@@ -2283,6 +2326,17 @@ final class ArgumentAnalyzer
                 }
             }
         }
+    }
+
+    /**
+     * Whether the method is a `@method static` that __callStatic() runs
+     */
+    private static function isMagicStaticMethod(Codebase $codebase, MethodIdentifier $method_id): bool
+    {
+        $class_storage = $codebase->classlikes->getStorageFor($method_id->fq_class_name);
+
+        return isset($class_storage?->pseudo_static_methods[$method_id->method_name])
+            && $codebase->methodExists(new MethodIdentifier($method_id->fq_class_name, '__callstatic'));
     }
 
     /**
@@ -2391,6 +2445,10 @@ final class ArgumentAnalyzer
             && !$input_type_changed
             && ($unpack || ($context->vars_in_scope[$var_id] ?? null) === $input_type)
         ) {
+            if (!$unpack && $input_type->kind_from_docblock && !$param_type->from_docblock) {
+                $context->vars_in_scope[$var_id] = $input_type->setProperties(['kind_from_docblock' => false]);
+            }
+
             return;
         }
 
@@ -2399,7 +2457,7 @@ final class ArgumentAnalyzer
         }
 
         if ($was_cloned) {
-            $context->removeVarFromConflictingClauses($var_id, null, $statements_analyzer);
+            $context->removeVarFromConflictingClauses($var_id, null, $statements_analyzer, false);
         }
 
         if ($unpacked_array instanceof TArray || $unpacked_array instanceof TKeyedArray) {
@@ -2998,7 +3056,6 @@ final class ArgumentAnalyzer
                     $function_storage,
                     $function_param,
                     $argument_offset,
-                    $specialize_taint,
                     $argument_name,
                     $unpacked_argument_offset,
                     $expr,
@@ -3593,7 +3650,6 @@ final class ArgumentAnalyzer
         ?FunctionLikeStorage $function_storage,
         FunctionLikeParameter $function_param,
         int $argument_offset,
-        bool $specialize_taint,
         ?string $argument_name,
         ?int $unpacked_argument_offset,
         PhpParser\Node\Expr $expr,
@@ -3665,7 +3721,6 @@ final class ArgumentAnalyzer
                 $method_id,
                 $function_param,
                 $offset,
-                $specialize_taint,
                 $name,
                 $any_following,
                 $call_location,
@@ -3693,7 +3748,6 @@ final class ArgumentAnalyzer
         MethodIdentifier $method_id,
         FunctionLikeParameter $function_param,
         int $param_offset,
-        bool $specialize_taint,
         ?string $argument_name,
         bool $any_following,
         CodeLocation $call_location,
@@ -3707,7 +3761,6 @@ final class ArgumentAnalyzer
         $dispatch_node = DataFlowNode::getForDispatch(
             $cased_method_id,
             $param_offset,
-            $specialize_taint,
             $argument_name,
             $any_following,
         );
@@ -3727,7 +3780,6 @@ final class ArgumentAnalyzer
                 $cased_method_id,
                 $function_param,
                 $param_offset,
-                $specialize_taint,
                 $argument_name,
                 $any_following,
             ));
@@ -3784,13 +3836,11 @@ final class ArgumentAnalyzer
         string $cased_method_id,
         FunctionLikeParameter $function_param,
         int $param_offset,
-        bool $specialize_taint,
         ?string $argument_name,
         bool $any_following,
     ): ?array {
         $new_sinks = [];
         $variadic_paths = [];
-        $body_paths = [];
         $call_specialized_overrides = [];
 
         $cased_method_name = explode('::', $cased_method_id)[1];
@@ -3843,15 +3893,13 @@ final class ArgumentAnalyzer
                 }
             }
 
-            // a specialized call takes the method itself through its own parameter: only the overrides,
-            // which it used not to take at all
-            if ($specialize_taint && !$is_override) {
+            // the call goes to the method itself through its own parameter, for the classes inheriting it too
+            if (!$is_override) {
                 continue;
             }
 
             // an override specialized by call, with a body, is entered by each call with its own specialization
-            if ($is_override
-                && $dependent_storage
+            if ($dependent_storage
                 && $dependent_storage->specialize_call
                 && $dependent_storage->location
             ) {
@@ -3875,8 +3923,7 @@ final class ArgumentAnalyzer
             // location of the method, which the dispatch of its returns leaves (see
             // MethodCallReturnTypeFetcher::getReturnDispatchNode()): what its body returns of the
             // argument then reaches the call.
-            $specialization_location = $is_override
-                && $dependent_storage
+            $specialization_location = $dependent_storage
                 && $dependent_storage->location
                 && TaintFlowGraph::isCallSpecialized(
                     $taint_flow_graph,
@@ -3887,25 +3934,15 @@ final class ArgumentAnalyzer
                     ? $dependent_storage->location
                     : null;
 
+            // the parameters of the body, which the classes inheriting an override share
             $get_new_sink = static fn(int $offset): DataFlowNode => $dependent_storage
-                && $specialization_location
                 ? DataFlowNode::getForMethodArgument(
                     FunctionLikeAnalyzer::getCasedBodyMethodId($codebase, $dependent_method_id),
                     $offset,
                     $dependent_storage,
                     $specialization_location,
                 )
-                // Resolve the declaring method's storage (a dependent class usually inherits the
-                // method, so it has no storage under its own id) so this node's location -- and the
-                // declared parameter it is keyed by -- is the same canonical one used wherever else
-                // the node id is created.
-                : DataFlowNode::getForMethodArgumentById(
-                    $codebase->methods,
-                    $dependent_classlike_storage->name . '::' . $cased_method_name,
-                    $offset,
-                    null,
-                    null,
-                ) ?? DataFlowNode::getForCallableArg(
+                : DataFlowNode::getForCallableArg(
                     'inherited-method',
                     $dependent_classlike_storage->name . '::' . $cased_method_name,
                     $offset,
@@ -3921,40 +3958,6 @@ final class ArgumentAnalyzer
                     $variadic_paths[] = [
                         $new_sink,
                         DataFlowNode::getForVariadicArguments($get_new_sink($dependent_variadic_offset)),
-                    ];
-                }
-            }
-
-            if (!$is_override || !$dependent_storage || $specialization_location) {
-                continue;
-            }
-
-            // the body of a method the class inherits, or aliases, has parameters of its own, which a call on the
-            // class links to these (see processTaintedness())
-            $cased_body_method_id = FunctionLikeAnalyzer::getCasedBodyMethodId($codebase, $dependent_method_id);
-
-            if (strtolower($cased_body_method_id)
-                === strtolower($dependent_classlike_storage->name . '::' . $cased_method_name)
-            ) {
-                continue;
-            }
-
-            foreach ($dependent_offsets as $dependent_offset) {
-                $body_node = DataFlowNode::getForMethodArgument(
-                    $cased_body_method_id,
-                    $dependent_offset,
-                    $dependent_storage,
-                );
-                $body_paths[] = [$get_new_sink($dependent_offset), $body_node];
-
-                if ($dependent_variadic_offset !== null && $dependent_offset > $dependent_variadic_offset) {
-                    $variadic_paths[] = [
-                        $body_node,
-                        DataFlowNode::getForVariadicArguments(DataFlowNode::getForMethodArgument(
-                            $cased_body_method_id,
-                            $dependent_variadic_offset,
-                            $dependent_storage,
-                        )),
                     ];
                 }
             }
@@ -3983,10 +3986,7 @@ final class ArgumentAnalyzer
             self::addOverrideParamSink($taint_flow_graph, $new_sink);
         }
 
-        // the dispatch may already lead to the body, of another class extending this one
-        $body_paths = array_filter($body_paths, static fn(array $path): bool => !isset($new_sinks[$path[1]->id]));
-
-        foreach ([...$body_paths, ...$variadic_paths] as [$from_node, $to_node]) {
+        foreach ($variadic_paths as [$from_node, $to_node]) {
             $taint_flow_graph->addNode($to_node);
             $taint_flow_graph->addPath($from_node, $to_node, 'arg');
         }

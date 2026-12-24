@@ -20,6 +20,8 @@ use Psalm\Internal\Type\Comparator\CallableTypeComparator;
 use Psalm\Internal\Type\Comparator\ClassLikeStringComparator;
 use Psalm\Internal\Type\Comparator\TypeComparisonResult;
 use Psalm\Internal\Type\Comparator\UnionTypeComparator;
+use Psalm\Internal\TypeVisitor\ContainsTypeVariableVisitor;
+use Psalm\Internal\TypeVisitor\FromDocblockFinder;
 use Psalm\Internal\TypeVisitor\TypeVariableResolver;
 use Psalm\Issue\DocblockTypeContradiction;
 use Psalm\Issue\TypeDoesNotContainNull;
@@ -1505,11 +1507,15 @@ final class AssertionReconciler extends Reconciler
             if ($code_location
                 && $key
                 && !$assertion->hasEquality()
-                && $new_type_part instanceof TNamedObject
+                && ($new_type_part instanceof TNamedObject
+                    || $new_type_part instanceof TIterable
+                    || $new_type_part instanceof TArray
+                    || $new_type_part instanceof TKeyedArray)
                 && (!($statements_analyzer->getSource()->getSource() instanceof TraitAnalyzer)
                     || $key !== '$this')
                 && (!$assertion instanceof IsAClass
                     || !$assertion->strict_subclass
+                    || !$new_type_part instanceof TNamedObject
                     || !array_filter(
                         $existing_var_type->getAtomicTypes(),
                         static fn(Atomic $type): bool => self::mayBeOfTheClassItself($codebase, $type, $new_type_part),
@@ -1531,9 +1537,12 @@ final class AssertionReconciler extends Reconciler
                 && !$redundant_comparison_result->type_variable_lower_bounds
                 && !$redundant_comparison_result->type_variable_upper_bounds
             ) {
-                // never is contained by every type, but is no object either: the check of it can't be true
+                // never is contained by every type, but no value is of it: the check of it can't be true
                 self::triggerIssueForImpossible(
-                    $existing_var_type,
+                    // the values of a native array or iterable that only a docblock declares
+                    !$new_type_part instanceof TNamedObject && (new FromDocblockFinder())->isIn($existing_var_type)
+                        ? $existing_var_type->setProperties(['from_docblock' => true])
+                        : $existing_var_type,
                     $existing_var_type->getId(),
                     $key,
                     $assertion,
@@ -1616,7 +1625,7 @@ final class AssertionReconciler extends Reconciler
                         && !($existing_var_type->hasLiteralClassString()
                             && $assertion instanceof IsAClass))
                 ) {
-                    if ($existing_var_type->from_docblock) {
+                    if (self::isGivenByDocblock($existing_var_type, $assertion)) {
                         IssueBuffer::maybeAdd(
                             new DocblockTypeContradiction(
                                 'Cannot resolve types for '
@@ -2593,33 +2602,16 @@ final class AssertionReconciler extends Reconciler
             return $iterable instanceof TNonEmptyArray ? null : Type::getEmptyArrayAtomic();
         }
 
-        $filtered_atomic_type = TKeyedArray::make(
-            $type_1_properties,
-            $keyed_array->class_strings,
-            $fallback_types,
-            $keyed_array->is_list,
-            $keyed_array->from_docblock,
-        );
+        // $keyed_array may be the array compared with the narrowed one, whose next key is not known then
+        $filtered_atomic_type = $keyed_array
+            ->setNextKey($keyed_array->next_key === null ? null : false)
+            ->withItems($type_1_properties, $fallback_types);
 
         if (!$filtered_atomic_type instanceof TKeyedArray) {
             return $filtered_atomic_type;
         }
 
-        $filtered_atomic_type = $filtered_atomic_type->setIsCallable($keyed_array->is_callable);
-
-        // a non-empty array that is a list has a first item
-        if ($iterable instanceof TNonEmptyArray
-            && $filtered_atomic_type->is_list
-            && $filtered_atomic_type->fallback_params !== null
-            && !$filtered_atomic_type->isNonEmpty()
-        ) {
-            $properties = $filtered_atomic_type->properties;
-            $properties[0] = ($properties[0] ?? $filtered_atomic_type->fallback_params[1])
-                ->setPossiblyUndefined(false);
-            $filtered_atomic_type = $filtered_atomic_type->setProperties($properties);
-        }
-
-        return $filtered_atomic_type;
+        return $iterable instanceof TNonEmptyArray ? $filtered_atomic_type->setNonEmpty() : $filtered_atomic_type;
     }
 
     /**
@@ -2644,8 +2636,8 @@ final class AssertionReconciler extends Reconciler
     }
 
     /**
-     * The object of a non-final class or of an interface that a callable may be (a child or an implementation may
-     * declare __invoke()), or null if one of the types isn't a callable and the other such an object
+     * The object of a shape, of a non-final class or of an interface that a callable may be (a child or an
+     * implementation may declare __invoke()), or null if one of the types isn't a callable and the other such an object
      *
      * @psalm-capabilities read-props
      */
@@ -2654,11 +2646,15 @@ final class AssertionReconciler extends Reconciler
         Atomic $type_1,
         Atomic $type_2,
         bool $objects_only = false,
-    ): ?TNamedObject {
+    ): TNamedObject|TObjectWithProperties|null {
         foreach ([[$type_1, $type_2], [$type_2, $type_1]] as [$callable, $object]) {
             if ((!$objects_only || $callable instanceof TCallableObject)
                 && AtomicTypeComparator::mayBeTheSameCallableObject($codebase, $callable, $object)
             ) {
+                if ($object instanceof TObjectWithProperties && $object->isCallableType()) {
+                    return $object;
+                }
+
                 // a callable object keeps its signature
                 return $object->addIntersectionType(
                     $callable instanceof TCallableObject && !$callable->extra_types
@@ -2990,7 +2986,9 @@ final class AssertionReconciler extends Reconciler
             return $existing_part;
         }
 
-        return self::narrowsTypeArguments($codebase, $existing_part, $new_part) ? $new_part : null;
+        return self::narrowsTypeArguments($codebase, $existing_part, $new_part)
+            ? $new_part
+            : self::narrowTypeArgumentsOfSubclass($codebase, $existing_part, $new_part);
     }
 
     /**
@@ -3018,6 +3016,78 @@ final class AssertionReconciler extends Reconciler
     }
 
     /**
+     * A generic object of a class that is one of a generic class it extends (`Pair<int|float, string|bool>` that is a
+     * `Base<string, int>`, where `Pair<A, B>` extends `Base<B, A>`), with each type argument narrowed to what the
+     * argument of the other class it is passed as allows (`Pair<int, string>`), or null when that isn't one type
+     */
+    private static function narrowTypeArgumentsOfSubclass(
+        Codebase $codebase,
+        Atomic $child,
+        Atomic $parent,
+    ): ?TGenericObject {
+        if (!$child instanceof TGenericObject
+            || !$parent instanceof TGenericObject
+            || strtolower($child->value) === strtolower($parent->value)
+            || $child->extra_types
+            || $parent->extra_types
+            || $child->hasUnknownArgument()
+            || $parent->hasUnknownArgument()
+            // the bounds of a type variable are narrowed where its values are known
+            || (new ContainsTypeVariableVisitor())->isInAny([$child, $parent])
+            || !AtomicTypeComparator::isChildOf($codebase, $child->value, $parent->value)
+        ) {
+            return null;
+        }
+
+        $child_offsets = null;
+
+        $passed_params = TemplateStandinTypeReplacer::getMappedGenericTypeParams(
+            $codebase,
+            $child,
+            $parent,
+            input_offsets: $child_offsets,
+        );
+
+        $type_params = $child->type_params;
+
+        foreach ($passed_params as $offset => $passed_param) {
+            $parent_param = $parent->type_params[$offset] ?? null;
+
+            if ($parent_param === null) {
+                return null;
+            }
+
+            $child_offset = $child_offsets[$offset] ?? null;
+
+            // an argument passed in another type (`Base<list<A>>`) is not narrowed, and has to fit already
+            if ($child_offset === null) {
+                if (!UnionTypeComparator::isContainedBy($codebase, $passed_param, $parent_param)) {
+                    return null;
+                }
+
+                continue;
+            }
+
+            // a child written with fewer type arguments than it has templates
+            if (!isset($type_params[$child_offset])) {
+                return null;
+            }
+
+            $narrowed_param = Type::intersectUnionTypes($type_params[$child_offset], $parent_param, $codebase);
+
+            if ($narrowed_param === null || $narrowed_param->isNever()) {
+                return null;
+            }
+
+            $type_params[$child_offset] = $narrowed_param;
+        }
+
+        $narrowed = $child->setTypeParams($type_params);
+
+        return AtomicTypeComparator::isContainedBy($codebase, $narrowed, $parent) ? $narrowed : null;
+    }
+
+    /**
      * The intersection of objects neither of which contains the other: an interface and a class that can implement
      * it, or a subclass, which narrows the class part of an intersection and keeps the interfaces already known
      */
@@ -3028,6 +3098,13 @@ final class AssertionReconciler extends Reconciler
     ): ?TNamedObject {
         if (!$type_1_atomic instanceof TNamedObject || !$type_2_atomic instanceof TNamedObject) {
             return null;
+        }
+
+        $narrowed_child = self::narrowTypeArgumentsOfSubclass($codebase, $type_1_atomic, $type_2_atomic)
+            ?? self::narrowTypeArgumentsOfSubclass($codebase, $type_2_atomic, $type_1_atomic);
+
+        if ($narrowed_child !== null) {
+            return $narrowed_child;
         }
 
         // a subclass of a generic class is the subclass with the type arguments the class has
@@ -3742,6 +3819,14 @@ final class AssertionReconciler extends Reconciler
             return self::narrowTemplateToClass($codebase, $type_1_atomic, $type_2_atomic);
         }
 
+        if (($type_1_atomic instanceof TTemplateParamClass && $type_1_atomic->getEffectiveUnionBound() !== null
+                && $type_2_atomic instanceof TClassString)
+            || ($type_2_atomic instanceof TTemplateParamClass && $type_2_atomic->getEffectiveUnionBound() !== null
+                && $type_1_atomic instanceof TClassString)
+        ) {
+            return self::narrowTemplateParamClassWithClassString($codebase, $type_1_atomic, $type_2_atomic);
+        }
+
         //we filter both types of standard iterables
         if (($type_2_atomic instanceof TGenericObject
                 || $type_2_atomic instanceof TArray
@@ -3937,6 +4022,49 @@ final class AssertionReconciler extends Reconciler
         $narrowed_bound = self::filterTypeWithAnother($codebase, $template->as, new Union([$class]));
 
         return $narrowed_bound === null ? null : $template->replaceAs($narrowed_bound);
+    }
+
+    private static function narrowTemplateParamClassWithClassString(
+        Codebase $codebase,
+        TClassString $type_1_atomic,
+        TClassString $type_2_atomic,
+    ): ?TTemplateParamClass {
+        if ($type_1_atomic instanceof TTemplateParamClass
+            && ($bound_1 = $type_1_atomic->getEffectiveUnionBound()) !== null
+        ) {
+            $template_class = $type_1_atomic;
+            $other_class = $type_2_atomic;
+            $existing_bound = $bound_1;
+            $other_bound = $other_class->as_type !== null ? new Union([$other_class->as_type]) : null;
+        } elseif ($type_2_atomic instanceof TTemplateParamClass
+            && ($bound_2 = $type_2_atomic->getEffectiveUnionBound()) !== null
+        ) {
+            $template_class = $type_2_atomic;
+            $other_class = $type_1_atomic;
+            $existing_bound = $other_class->as_type !== null ? new Union([$other_class->as_type]) : null;
+            $other_bound = $bound_2;
+        } else {
+            return null;
+        }
+
+        if ($existing_bound === null || $other_bound === null) {
+            return null;
+        }
+
+        $narrowed_bound = self::filterTypeWithAnother($codebase, $existing_bound, $other_bound);
+
+        if ($narrowed_bound === null) {
+            return null;
+        }
+
+        return TypeParser::getGenericParamClass(
+            $template_class->param_name,
+            $narrowed_bound,
+            $template_class->defining_class,
+            $template_class->from_docblock,
+            $type_1_atomic->is_interface || $type_2_atomic->is_interface,
+            $type_1_atomic->is_enum || $type_2_atomic->is_enum,
+        );
     }
 
     private static function refineContainedAtomicWithAnother(
@@ -4786,23 +4914,44 @@ final class AssertionReconciler extends Reconciler
             return false;
         }
 
-        $is_name = $type instanceof TClassString;
+        $is_name = $type instanceof TClassString || $type instanceof TLiteralClassString;
         if ($type instanceof TClassString) {
             $type = $type->as_type;
+        } elseif ($type instanceof TLiteralClassString) {
+            $type = new TNamedObject($type->value);
         }
 
         if (!$type instanceof TNamedObject) {
             return false;
         }
 
+        $target_class_lc = $codebase->classlikes->getUnAliasedNameLc($class->value);
+        $matched_class_name = null;
+
         $class_name = $codebase->classlikes->getUnAliasedName($type->value);
-        if (strtolower($class_name) !== $codebase->classlikes->getUnAliasedNameLc($class->value)) {
+        if (strtolower($class_name) === $target_class_lc) {
+            $matched_class_name = $class_name;
+        } else {
+            foreach ($type->getIntersectionTypes() as $intersection_type) {
+                if (!$intersection_type instanceof TNamedObject) {
+                    continue;
+                }
+
+                $intersection_class_name = $codebase->classlikes->getUnAliasedName($intersection_type->value);
+                if (strtolower($intersection_class_name) === $target_class_lc) {
+                    $matched_class_name = $intersection_class_name;
+                    break;
+                }
+            }
+        }
+
+        if ($matched_class_name === null) {
             return false;
         }
 
         // no object is of exactly an abstract class or an interface, but their names can be given
-        if (!$is_name && $codebase->classlike_storage_provider->has($class_name)) {
-            $storage = $codebase->classlike_storage_provider->get($class_name);
+        if (!$is_name && $codebase->classlike_storage_provider->has($matched_class_name)) {
+            $storage = $codebase->classlike_storage_provider->get($matched_class_name);
 
             return !$storage->abstract && !$storage->is_interface;
         }
@@ -5360,7 +5509,7 @@ final class AssertionReconciler extends Reconciler
      *
      * @psalm-capabilities read-props|write-props
      */
-    private static function canBeIntersected(
+    public static function canBeIntersected(
         Codebase $codebase,
         TNamedObject $existing_type_part,
         TNamedObject $new_type_part,
