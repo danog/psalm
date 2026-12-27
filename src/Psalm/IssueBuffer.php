@@ -14,6 +14,7 @@ use Psalm\Internal\ExecutionEnvironment\GitInfoCollector;
 use Psalm\Internal\Perf;
 use Psalm\Internal\Perf\DumpWriter;
 use Psalm\Internal\Provider\FileProvider;
+use Psalm\Internal\Testing\Witness;
 use Psalm\Issue\CodeIssue;
 use Psalm\Issue\ConfigIssue;
 use Psalm\Issue\MixedIssue;
@@ -91,6 +92,13 @@ final class IssueBuffer
     private static array $issues_data = [];
 
     /**
+     * What a `--test` run records about the analysis: never reported
+     *
+     * @var array<string, list<IssueData>>
+     */
+    private static array $witnesses = [];
+
+    /**
      * @var array<string, int>
      */
     private static array $fixable_issue_counts = [];
@@ -158,6 +166,13 @@ final class IssueBuffer
     public static function addUnusedSuppression(string $file_path, int $offset, string $issue_type): void
     {
         if (str_starts_with($issue_type, 'Tainted')) {
+            return;
+        }
+
+        // these need the graph of variable uses, which the taint graph replaces
+        if (in_array($issue_type, ['ComplexFunction', 'ComplexMethod', 'UnusedForeachValue', 'UnusedVariable'], true)
+            && ProjectAnalyzer::getInstance()->getCodebase()->taint_flow_graph !== null
+        ) {
             return;
         }
 
@@ -267,9 +282,22 @@ final class IssueBuffer
             return false;
         }
 
+        // neither the taint analysis nor a setting is about a witness
+        if ($e instanceof Witness) {
+            self::addIssues([$e->getFilePath() => [$e->toIssueData(IssueData::SEVERITY_INFO)]]);
+
+            return false;
+        }
+
         $is_tainted = str_starts_with($issue_type, 'Tainted');
 
-        if ($codebase->taint_flow_graph && !$is_tainted) {
+        if ($codebase->taint_flow_graph
+            && !$is_tainted
+            // every issue counts in a test run, except those that need the graph of variable uses:
+            // the taint graph replaces it, so each parameter looks unused
+            && ($project_analyzer->test_run === null
+                || in_array($issue_type, ['PossiblyUnusedParam', 'UnusedClosureParam', 'UnusedParam'], true))
+        ) {
             return false;
         }
 
@@ -335,7 +363,8 @@ final class IssueBuffer
             }
         }
 
-        return true;
+        // the caller may stop at the issue, and lose the taints of the function
+        return $codebase->taint_flow_graph === null || $is_tainted;
     }
 
     private static function removeRecordedIssue(string $issue_type, int $file_offset): void
@@ -397,6 +426,23 @@ final class IssueBuffer
     public static function getIssuesData(): array
     {
         return self::$issues_data;
+    }
+
+    /**
+     * The issues and the witnesses of a `--test` run
+     *
+     * @internal
+     * @return array<string, list<IssueData>>
+     */
+    public static function getAllIssuesData(): array
+    {
+        $issues_data = self::$issues_data;
+
+        foreach (self::$witnesses as $file_path => $witnesses) {
+            $issues_data[$file_path] = [...($issues_data[$file_path] ?? []), ...$witnesses];
+        }
+
+        return $issues_data;
     }
 
     /**
@@ -521,7 +567,13 @@ final class IssueBuffer
                     . ':' . $issue->column_from
                     . ' ' . ($issue->dupe_key ?? $issue->message);
 
-                if (!self::alreadyEmitted($emitted_key)) {
+                if (self::alreadyEmitted($emitted_key)) {
+                    continue;
+                }
+
+                if ($issue->type === Witness::class) {
+                    self::$witnesses[$file_path][] = $issue;
+                } else {
                     self::$issues_data[$file_path][] = $issue;
                 }
             }
@@ -551,6 +603,11 @@ final class IssueBuffer
         $error_count = 0;
         $info_count = 0;
 
+        $is_test_run = $project_analyzer->test_run !== null;
+
+        if ($is_test_run) {
+            self::$issues_data = self::getAllIssuesData();
+        }
 
         $issues_data = [];
 
@@ -569,7 +626,9 @@ final class IssueBuffer
                     $file_issues,
                     static fn(IssueData $d1, IssueData $d2): int => [$d1->file_path, $d1->line_from, $d1->column_from]
                         <=>
-                        [$d2->file_path, $d2->line_from, $d2->column_from],
+                        [$d2->file_path, $d2->line_from, $d2->column_from]
+                        // a receipt doesn't depend on the order in which the workers sent the issues
+                        ?: ($is_test_run ? [$d1->type, $d1->message] <=> [$d2->type, $d2->message] : 0),
                 );
                 self::$issues_data[$file_path] = $file_issues;
             }
@@ -682,6 +741,10 @@ final class IssueBuffer
                 }
             } else {
             }
+        }
+
+        if ($project_analyzer->test_run !== null) {
+            $issues_data = self::$issues_data = $project_analyzer->test_run->check($issues_data);
         }
 
         Perf\Collector::step('output');
@@ -858,6 +921,8 @@ final class IssueBuffer
                 $performance_summary_to_stderr,
             );
         }
+
+        $project_analyzer->test_run?->finish($error_count);
 
         if ($error_count
             && !($codebase->taint_flow_graph
@@ -1040,6 +1105,7 @@ final class IssueBuffer
     public static function clearCache(): void
     {
         self::$issues_data = [];
+        self::$witnesses = [];
         self::$emitted = [];
         self::$error_count = 0;
         self::$recording_level = 0;
@@ -1055,6 +1121,7 @@ final class IssueBuffer
     {
         $current_data = self::$issues_data;
         self::$issues_data = [];
+        self::$witnesses = [];
         self::$emitted = [];
 
         return $current_data;

@@ -23,6 +23,7 @@ use Psalm\Internal\Provider\ParserCacheProvider;
 use Psalm\Internal\Provider\ProjectCacheProvider;
 use Psalm\Internal\Provider\Providers;
 use Psalm\Internal\Provider\StatementsProvider;
+use Psalm\Internal\Testing\TestRun;
 use Psalm\Issue\ClassMustBeFinal;
 use Psalm\Issue\CodeIssue;
 use Psalm\Issue\InvalidFalsableReturnType;
@@ -137,6 +138,8 @@ final class ProjectAnalyzer
     public ?int $onchange_line_limit = null;
 
     public bool $provide_completion = false;
+
+    public ?TestRun $test_run = null;
 
     /**
      * @var list<string>
@@ -389,17 +392,34 @@ final class ProjectAnalyzer
         return $message;
     }
 
-    public function check(string $base_dir, bool $is_diff = false): void
+    /**
+     * @return array<string, string>
+     * @psalm-mutation-free
+     */
+    public function getProjectFiles(): array
+    {
+        return $this->project_files;
+    }
+
+    /**
+     * @param ?array<string, string> $selected_files the project files of this run if not all: the others are not
+     *                                               scanned either, unless a file of the run needs them
+     */
+    public function check(string $base_dir, bool $is_diff = false, ?array $selected_files = null): void
     {
         if (!$base_dir) {
             throw new InvalidArgumentException('Cannot work with empty base_dir');
         }
         Perf\Collector::stage('scan.setup');
 
+        if ($selected_files !== null) {
+            $this->project_files = $selected_files;
+        }
+
         $diff_files = null;
         $deleted_files = null;
 
-        $this->full_run = true;
+        $this->full_run = $selected_files === null;
 
         Perf\Collector::step('reference_cache.load');
         $reference_cache = $this->file_reference_provider->loadReferenceCache(true);
@@ -490,7 +510,7 @@ final class ProjectAnalyzer
             $this,
             $this->threads,
             $this->codebase->alter_code,
-            true,
+            $selected_files === null,
         );
     }
 

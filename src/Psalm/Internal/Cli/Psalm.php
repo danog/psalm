@@ -28,6 +28,7 @@ use Psalm\Internal\Provider\ParserCacheProvider;
 use Psalm\Internal\Provider\ProjectCacheProvider;
 use Psalm\Internal\Provider\Providers;
 use Psalm\Internal\Stubs\Generator\StubsGenerator;
+use Psalm\Internal\Testing\TestRun;
 use Psalm\IssueBuffer;
 use Psalm\Progress\DebugProgress;
 use Psalm\Progress\DefaultProgress;
@@ -106,6 +107,7 @@ require_once __DIR__ . '/../IncludeCollector.php';
 require_once __DIR__ . '/../../IssueBuffer.php';
 require_once __DIR__ . '/../../Report.php';
 require_once __DIR__ . '/IdeDetector.php';
+require_once __DIR__ . '/TestExitGuard.php';
 require_once __DIR__ . '/../Perf/Collector.php';
 
 /**
@@ -164,6 +166,8 @@ final class Psalm
         'update-baseline',
         'use-baseline:',
         'use-ini-defaults',
+        'test::',
+        'test-receipt:',
         'version',
         'php-version:',
         'generate-json-map:',
@@ -185,6 +189,11 @@ final class Psalm
         'find-unused-psalm-suppress',
         'error-level:',
     ];
+
+
+    private const TEST_WITH_VALUE = '--test takes no value';
+
+    private const RECEIPT_WITHOUT_PATH = '--test-receipt takes one path';
 
     /**
      * @param array<int,string> $argv
@@ -221,7 +230,9 @@ final class Psalm
 
         self::validateCliArguments($args);
 
-        self::startPerformanceCollector($options, $given_option_names, $option_args);
+        $options_without_values = self::withoutOptionValues($option_args);
+
+        self::startPerformanceCollector($options, $given_option_names, $options_without_values);
 
         CliUtils::setMemoryLimit($options);
 
@@ -243,11 +254,17 @@ final class Psalm
             exit;
         }
 
+        self::rejectTestOptions($options, $args, count($option_args), $options_without_values);
+
         $current_dir = self::getCurrentDir($options);
 
         $path_to_config = CliUtils::getPathToConfig($options);
 
         $vendor_dir = CliUtils::getVendorDir($current_dir);
+
+        if (isset($options['test']) && !isset($options['v'])) {
+            TestExitGuard::arm();
+        }
 
         // capture environment before registering autoloader (it may destroy it)
         IssueBuffer::captureServer($_SERVER);
@@ -311,12 +328,19 @@ final class Psalm
 
         if (isset($options['set-baseline'])) {
             if (is_array($options['set-baseline'])) {
-                fwrite(STDERR, 'Only one baseline file can be created at a time' . PHP_EOL);
-                exit(1);
+                CliUtils::rejectUsage('Only one baseline file can be created at a time');
             }
         }
 
         $paths_to_check = CliUtils::getPathsToCheck($options['f'] ?? null);
+
+        $receipt_path = self::initTest($options, (string) getcwd());
+
+        if (isset($options['test'])) {
+            // the caches don't hold the issues raised while parsing and scanning, such as a ParseError, and a server
+            // must not reuse the issues of this run, for which assertType() exists
+            $config->cache_directory = null;
+        }
 
         if ($config->resolve_from_config_file) {
             $current_dir = $config->base_dir;
@@ -390,6 +414,10 @@ final class Psalm
 
         CliUtils::initPhpVersion($options, $config, $project_analyzer);
 
+        $project_analyzer->test_run = isset($options['test'])
+            ? new TestRun($project_analyzer->getCodebase(), $receipt_path, $paths_to_check)
+            : null;
+
         $start_time = microtime(true);
 
         self::configureProjectAnalyzer(
@@ -402,6 +430,9 @@ final class Psalm
             $run_taint_analysis,
         );
 
+        // configureProjectAnalyzer() turns on the tracking of unused suppressions, which this turns off
+        $files_to_test = $project_analyzer->test_run?->selectFiles($project_analyzer->getProjectFiles());
+
         if ($config->run_taint_analysis || $run_taint_analysis) {
             $is_diff = false;
         }
@@ -411,8 +442,8 @@ final class Psalm
             $config->addPluginPath($plugin_path);
         }
 
-        if ($paths_to_check === null) {
-            $project_analyzer->check($current_dir, $is_diff);
+        if ($paths_to_check === null || $files_to_test !== null) {
+            $project_analyzer->check($current_dir, $is_diff, $files_to_test);
         } elseif ($paths_to_check) {
             $project_analyzer->checkPaths($paths_to_check);
         }
@@ -450,32 +481,143 @@ final class Psalm
     }
 
     /**
-     * @param list<string> $given_option_names
-     * @param list<string> $option_args the arguments getopt() read
+     * @param array<string, bool|list<mixed>|string> $options
+     * @param-out array<string, bool|list<mixed>|string> $options
+     * @return ?string the absolute path of the receipt that `--test-receipt=PATH` asks for
      */
-    private static function startPerformanceCollector(
+    private static function initTest(array &$options, string $cwd): ?string
+    {
+        $test = $options['test'] ?? null;
+        $receipt = $options['test-receipt'] ?? null;
+
+        if ($test === null && $receipt === null) {
+            return null;
+        }
+
+        $path = is_string($receipt) ? Path::makeAbsolute($receipt, $cwd) : null;
+        $error = match (true) {
+            $test === null => '--test-receipt needs --test',
+            $path === null && $receipt !== null => self::RECEIPT_WITHOUT_PATH,
+            $path !== null && file_exists($path) => $path . ' already exists',
+            isset($options['set-baseline']) || isset($options['update-baseline'])
+                || isset($options['clear-cache']) || isset($options['clear-global-cache'])
+                || isset($options['consolidate-cache'])
+                => '--test cannot be combined with --set-baseline, --update-baseline, --clear-cache,'
+                    . ' --clear-global-cache or --consolidate-cache',
+            // -f would replace the others
+            isset($options['f']) && CliUtils::getPathsToCheck(null) !== null
+                => '--test takes its paths with -f or as arguments, not both',
+            default => null,
+        };
+
+        if ($error !== null) {
+            CliUtils::rejectUsage($error);
+        }
+
+        // the baseline hides errors
+        $options['ignore-baseline'] = false;
+
+        return $path;
+    }
+
+    /**
+     * Refuses the test options that getopt() drops without a word, as the run would not be a test then, and what
+     * initTest() would refuse too late: --init writes the config before
+     *
+     * @param array<string, bool|list<mixed>|string> $options
+     * @param array<int, string> $args
+     * @param int $read_count how many arguments getopt() read
+     * @param array<int, string> $options_without_values
+     */
+    private static function rejectTestOptions(
         array $options,
-        array $given_option_names,
-        array $option_args,
+        array $args,
+        int $read_count,
+        array $options_without_values,
     ): void {
-        // getopt() drops an option given with an empty value
-        $is_value = false;
-        foreach ($option_args as $arg) {
-            // the value of the option before it, like the path in `--config psalm.xml`
-            if ($is_value) {
-                $is_value = false;
+        if (isset($options['v'])) {
+            return;
+        }
+
+        $test = $options['test'] ?? null;
+        $error = null;
+        $last_option = $options_without_values[$read_count - 1] ?? null;
+
+        if (is_string($test) || (is_array($test) && array_filter($test, is_string(...)) !== [])
+            || in_array('--test=', $options_without_values, true)
+        ) {
+            $error = self::TEST_WITH_VALUE;
+        } elseif ($last_option === '--test-receipt' || in_array('--test-receipt=', $options_without_values, true)) {
+            $error = self::RECEIPT_WITHOUT_PATH;
+        } elseif ($test !== null && isset($options['i'])) {
+            $error = '--test cannot be combined with --init';
+        }
+
+        foreach ($last_option === '--' ? array_slice($args, 0, $read_count) : $args as $i => $arg) {
+            if ($i >= $read_count && $arg === '--') {
+                break;
+            }
+
+            if ($test !== null && $i >= $read_count && preg_match('/^-./', $arg)) {
+                // getopt() doesn't read it, so the run would leave it out
+                $error ??= $arg . ' must come before the file paths';
+            }
+
+            if (isset($options_without_values[$i]) || !preg_match('/^--test(-receipt)?(=|$)/', $arg)) {
                 continue;
             }
 
-            if ($arg === '--debug-performance=' || $arg === '--profile=') {
-                $name = substr($arg, 2, -1);
-                fwrite(STDERR, '--' . $name . '= needs a path: use --' . $name . '=PATH or no value' . PHP_EOL);
-                exit(1);
+            // getopt() takes it for the value of the option before it, or stopped at a file path before it
+            $error ??= $i < $read_count
+                ? $arg . ' was read as the value of ' . $args[$i - 1] . ': give that value with ='
+                : $arg . ' must come before the file paths';
+        }
+
+        if ($error !== null) {
+            CliUtils::rejectUsage($error);
+        }
+    }
+
+    /**
+     * @param list<string> $option_args the arguments getopt() read
+     * @return array<int, string> those that are not the value of the option before them, like the path in
+     *     `--config psalm.xml`
+     */
+    private static function withoutOptionValues(array $option_args): array
+    {
+        $is_value = false;
+
+        foreach ($option_args as $i => $arg) {
+            if ($is_value) {
+                $is_value = false;
+                unset($option_args[$i]);
+                continue;
             }
 
             $is_value = str_starts_with($arg, '--')
                 ? in_array(substr($arg, 2) . ':', self::LONG_OPTIONS, true)
                 : strlen($arg) === 2 && in_array($arg[1] . ':', self::SHORT_OPTIONS, true);
+        }
+
+        return $option_args;
+    }
+
+    /**
+     * @param list<string> $given_option_names
+     * @param array<int, string> $options_without_values
+     */
+    private static function startPerformanceCollector(
+        array $options,
+        array $given_option_names,
+        array $options_without_values,
+    ): void {
+        // getopt() drops an option given with an empty value
+        foreach ($options_without_values as $arg) {
+            if ($arg === '--debug-performance=' || $arg === '--profile=') {
+                $name = substr($arg, 2, -1);
+                fwrite(STDERR, '--' . $name . '= needs a path: use --' . $name . '=PATH or no value' . PHP_EOL);
+                exit(1);
+            }
         }
 
         if (isset($options['debug-performance'])) {
@@ -713,6 +855,8 @@ final class Psalm
             $config_level = (int) $options['error-level'];
 
             if (!in_array($config_level, [1, 2, 3, 4, 5, 6, 7, 8], true)) {
+                TestExitGuard::setExitStatus(1);
+
                 throw new ConfigException(
                     'Invalid error level ' . $config_level,
                 );
@@ -1117,6 +1261,7 @@ final class Psalm
         }
         if ($force_jit && !$hasJit) {
             $progress->write('Exiting because --force-jit was set but JIT is not available.' . PHP_EOL . PHP_EOL);
+            TestExitGuard::setExitStatus(1);
             exit(1);
         }
 
@@ -1145,6 +1290,7 @@ final class Psalm
             
             fwrite(STDERR, $err);
             if (getenv('PSALM_IGNORE_NO_OVERCOMMIT') !== '1') {
+                TestExitGuard::setExitStatus(1);
                 exit(1);
             }
         }
@@ -1273,8 +1419,7 @@ final class Psalm
 
         if (isset($options['use-baseline'])) {
             if (!is_string($options['use-baseline'])) {
-                fwrite(STDERR, '--use-baseline must be a string' . PHP_EOL);
-                exit(1);
+                CliUtils::rejectUsage('--use-baseline must be a string');
             }
 
             $baseline_file_path = $options['use-baseline'];
@@ -1561,6 +1706,17 @@ final class Psalm
                 Update the baseline by removing fixed issues. This will not add new issues to the baseline
 
                 Add --include-php-versions to also include a list of PHP extension versions
+
+        Testing:
+            --test
+                Test a plugin or stubs: check the `// error: IssueType "text"` comments and the
+                Psalm\Testing\assertType() calls in fixtures/ next to the config.
+                Exits with 0 if they hold, 2 if not, 255 if not all was analyzed.
+                With paths in fixtures/ or support/, leaves out the other files in fixtures/. Such a run
+                doesn't report issues that need the whole project, like unused classes.
+
+            --test-receipt=PATH
+                With --test: write what Psalm found to the new file PATH, as JSON for test runners.
 
         Plugins:
             --plugin=PATH
