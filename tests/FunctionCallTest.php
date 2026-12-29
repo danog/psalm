@@ -4116,6 +4116,99 @@ final class FunctionCallTest extends TestCase
                 'ignored_issues' => [],
                 'php_version' => '7.4',
             ],
+            'functionsReturningAResourceMayFail' => [
+                'code' => '<?php
+                    $dba = dba_open("a", "c");
+                    if ($dba === false) {
+                        echo "failed";
+                    }
+                    $persistent = dba_popen("a", "c");
+
+                    /**
+                     * @param resource $odbc
+                     * @param resource $zip
+                     */
+                    function f($odbc, $zip, PDO $pdo): void {
+                        $exec = odbc_exec($odbc, "select 1");
+                        /** @psalm-check-type-exact $exec = resource|false */;
+                        $do = odbc_do($odbc, "select 1");
+                        /** @psalm-check-type-exact $do = resource|false */;
+                        $types = odbc_gettypeinfo($odbc);
+                        /** @psalm-check-type-exact $types = resource|false */;
+                        $entry = zip_read($zip);
+                        /** @psalm-check-type-exact $entry = resource|false */;
+                        $lob = $pdo->pgsqlLOBOpen("1", "r");
+                        /** @psalm-check-type-exact $lob = resource|false */;
+                    }',
+                'assertions' => [
+                    '$persistent===' => 'false|resource',
+                ],
+                'ignored_issues' => ['DeprecatedFunction', 'DeprecatedMethod'],
+                'php_version' => '8.3',
+            ],
+            'socketAndXmlParserFunctionsMayFailBeforePhp80' => [
+                'code' => '<?php
+                    /** @param resource $address */
+                    function f($address): void {
+                        $bound = socket_addrinfo_bind($address);
+                        /** @psalm-check-type-exact $bound = resource|false */;
+                        $connected = socket_addrinfo_connect($address);
+                        /** @psalm-check-type-exact $connected = resource|false */;
+                    }
+
+                    $parser = xml_parser_create("UTF-7");
+                    $ns_parser = xml_parser_create_ns("UTF-7");
+                    // only an unsupported encoding fails: an unchecked parser is not reported
+                    xml_parse(xml_parser_create(), "<a/>");',
+                'assertions' => [
+                    '$parser===' => 'false|resource',
+                    '$ns_parser===' => 'false|resource',
+                ],
+                'ignored_issues' => [],
+                'php_version' => '7.4',
+            ],
+            'pdoPgsqlMethodsMayFailAndHaveOptionalParameters' => [
+                'code' => '<?php
+                    function f(PDO $pdo): void {
+                        $oid = $pdo->pgsqlLOBCreate();
+                        /** @psalm-check-type-exact $oid = string|false */;
+                        if ($oid === false) {
+                            echo "failed";
+                        }
+
+                        $rows = $pdo->pgsqlCopyToArray("t");
+                        /** @psalm-check-type-exact $rows = array<array-key, mixed>|false */;
+                        if ($rows === false) {
+                            echo "failed";
+                        }
+
+                        $pdo->pgsqlCopyToArray(tableName: "t", separator: ",", nullAs: "", fields: null);
+                        $pdo->pgsqlCopyFromArray("t", ["1"]);
+                        $pdo->pgsqlCopyFromArray(tableName: "t", rows: ["1"], fields: null);
+                        $pdo->pgsqlCopyFromFile("t", "file");
+                        $pdo->pgsqlCopyFromFile(tableName: "t", filename: "file", fields: null);
+                        $pdo->pgsqlCopyToFile("t", "file");
+                        $pdo->pgsqlCopyToFile(tableName: "t", filename: "file", fields: null);
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['DeprecatedMethod'],
+                'php_version' => '8.3',
+            ],
+            'pdoPgsqlMethodsMayFailAndHaveOptionalParametersBeforePhp80' => [
+                'code' => '<?php
+                    function f(PDO $pdo): void {
+                        $oid = $pdo->pgsqlLOBCreate();
+                        /** @psalm-check-type-exact $oid = string|false */;
+                        $rows = $pdo->pgsqlCopyToArray("t");
+                        /** @psalm-check-type-exact $rows = array<array-key, mixed>|false */;
+                        $pdo->pgsqlCopyFromArray("t", ["1"]);
+                        $pdo->pgsqlCopyFromFile("t", "file");
+                        $pdo->pgsqlCopyToFile("t", "file");
+                    }',
+                'assertions' => [],
+                'ignored_issues' => ['DeprecatedMethod'],
+                'php_version' => '7.4',
+            ],
             'ociLobAndCollectionParametersBeforePhp80' => [
                 'code' => '<?php
                     function lob(OCILob $lob, OCILob $other): void {
@@ -10243,6 +10336,53 @@ final class FunctionCallTest extends TestCase
                 'ignored_issues' => [],
                 'php_version' => '8.6',
             ],
+            'ldapSearchReturnsAnArrayOnlyForSeveralConnections' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @param \LDAP\Connection|list<\LDAP\Connection> $either */
+                    function f(\LDAP\Connection $ldap, ?\LDAP\Connection $nullable, $either, array $args): void {
+                        $one = ldap_search($ldap, 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $one = \LDAP\Result|false */;
+
+                        $connected = ldap_search(ldap_connect('ldap://example.com'), 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $connected = \LDAP\Result|false */;
+
+                        $from_nullable = ldap_search($nullable, 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $from_nullable = \LDAP\Result|false */;
+
+                        $read = ldap_read(base: 'dc=example', filter: 'cn=*', sizelimit: 1, ldap: $ldap);
+                        /** @psalm-check-type-exact $read = \LDAP\Result|false */;
+
+                        $several = ldap_list([$ldap, $ldap], 'dc=example', ['cn=*', 'cn=a']);
+                        /** @psalm-check-type-exact $several = list<\LDAP\Result|false>|false */;
+
+                        $unknown = ldap_search($either, 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $unknown = \LDAP\Result|list<\LDAP\Result|false>|false */;
+
+                        $spread = ldap_search(...$args);
+                        /** @psalm-check-type-exact $spread = \LDAP\Result|list<\LDAP\Result|false>|false */;
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => ['MixedArgument', 'PossiblyFalseArgument', 'PossiblyNullArgument'],
+                'php_version' => '8.1',
+            ],
+            'ldapSearchReturnsAnArrayOnlyForSeveralConnectionsBeforePhp81' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /** @param resource $ldap */
+                    function f($ldap): void {
+                        $one = ldap_search($ldap, 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $one = resource|false */;
+
+                        $several = ldap_read([$ldap], 'dc=example', 'cn=*');
+                        /** @psalm-check-type-exact $several = list<resource|false>|false */;
+                    }
+                    PHP,
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'ldapFreeResultReturnsTrueOnPhp86' => [
                 'code' => <<<'PHP'
                     <?php
@@ -11878,6 +12018,16 @@ final class FunctionCallTest extends TestCase
                 'error_levels' => [],
                 'php_version' => '7.4',
             ],
+            'pdoPgsqlCopyToArrayDoesNotTakeNullFieldsBeforePhp80' => [
+                'code' => '<?php
+                    function f(PDO $pdo): void {
+                        /** @psalm-suppress DeprecatedMethod */
+                        $pdo->pgsqlCopyToArray("t", ",", "", null);
+                    }',
+                'error_message' => 'NullArgument',
+                'error_levels' => [],
+                'php_version' => '7.4',
+            ],
             'fileGetContentsContextIsNotTheSecondParameterBeforePhp80' => [
                 'code' => '<?php
                     file_get_contents("foo", stream_context_create());',
@@ -13147,7 +13297,48 @@ final class FunctionCallTest extends TestCase
                     function bar() : void {
                         foo($bar);
                     }',
-                'error_message' => 'NullReference',
+                'error_message' => 'NullReference - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:29',
+            ],
+            'newVariableForAByRefParamWithOnlyADocblockTypeIsANullArgument' => [
+                'code' => '<?php
+                    /** @param string $error */
+                    function check(string $value, &$error): bool {
+                        $error = "bad " . $value;
+                        return false;
+                    }
+
+                    function f(): void {
+                        check("a", $error);
+                    }',
+                'error_message' => 'NullArgument - src' . DIRECTORY_SEPARATOR . 'somefile.php:9:36 - Argument 2 of check cannot be null, undefined variable passed by reference to parameter with type string',
+            ],
+            'newVariableForAByRefParamOfAMethodWithOnlyADocblockTypeIsANullArgument' => [
+                'code' => '<?php
+                    final class C {
+                        /** @param string $error */
+                        public static function check(&$error): void {
+                            $error = "bad";
+                        }
+                    }
+
+                    function f(): void {
+                        C::check($error);
+                    }',
+                'error_message' => 'NullArgument - src' . DIRECTORY_SEPARATOR . 'somefile.php:10:34 - Argument 1 of C::check cannot be null, undefined variable passed by reference to parameter with type string',
+            ],
+            'newVariableForANativeMixedByRefParamWithADocblockTypeIsANullArgument' => [
+                'code' => '<?php
+                    /** @param string $error */
+                    function check(mixed &$error): void {
+                        $error = "bad";
+                    }
+
+                    function f(): void {
+                        check($error);
+                    }',
+                'error_message' => 'NullArgument - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:31 - Argument 1 of check cannot be null, undefined variable passed by reference to parameter with type string',
+                'error_levels' => [],
+                'php_version' => '8.0',
             ],
             'intCastByRef' => [
                 'code' => '<?php

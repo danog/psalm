@@ -324,9 +324,12 @@ final class IssueBuffer
             return;
         }
 
-        $taint_analysis = $codebase->taint_flow_graph !== null;
+        $tracks_taints = $codebase->config->trackTaintsInPath($file_path);
 
         foreach ($suppressed_issues as $offset => $issue_type) {
+            // no suppression of an unsuppressible issue is used, also not in a file the taint analysis ignores
+            $taint_analysis = $codebase->taint_flow_graph !== null
+                && ($tracks_taints || !$codebase->config->isSuppressible($issue_type));
             self::addUnusedSuppression($file_path, $offset, $issue_type, $taint_analysis);
         }
     }
