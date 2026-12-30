@@ -3041,6 +3041,121 @@ final class ArrayAssignmentTest extends TestCase
                 'assertions' => [],
                 'ignored_issues' => ['PossiblyNullArrayAssignment'],
             ],
+            'writeOnANullToIgnoreKeepsTheOtherKeys' => [
+                'code' => '<?php
+                    /**
+                     * @return array{a: string, b: string}|null
+                     * @psalm-ignore-nullable-return
+                     */
+                    function row(): ?array {
+                        return rand(0, 1) ? ["a" => "x", "b" => "y"] : null;
+                    }
+
+                    /**
+                     * @return array{a: array{x: int, y: int}, b: int}|null
+                     * @psalm-ignore-nullable-return
+                     */
+                    function nested(): ?array {
+                        return rand(0, 1) ? ["a" => ["x" => 1, "y" => 2], "b" => 3] : null;
+                    }
+
+                    /**
+                     * @return null
+                     * @psalm-ignore-nullable-return
+                     */
+                    function onlyNull() {
+                        return null;
+                    }
+
+                    /** @return array{a: string, b: string}|null */
+                    function honest(): ?array {
+                        return row();
+                    }
+
+                    $row = row();
+                    $row["a"] = "z";
+
+                    $nested = nested();
+                    $nested["a"]["x"] = 5;
+
+                    $only_null = onlyNull();
+                    $only_null["a"] = "z";
+
+                    $honest = honest();
+                    $honest["a"] = "z";',
+                'assertions' => [
+                    '$row===' => "array{a: 'z', b: string}",
+                    '$nested===' => 'array{a: array{x: 5, y: int}, b: int}',
+                    '$only_null===' => "array{a: 'z'}",
+                    '$honest===' => "array{a: 'z', b?: string}",
+                ],
+            ],
+            'variableKeyWrittenInAnItemThatIsANullToIgnoreKeepsTheOtherKeys' => [
+                'code' => '<?php
+                    /**
+                     * @return array{x: int, y: int, ...<string, int>}|null
+                     * @psalm-ignore-nullable-return
+                     */
+                    function item(): ?array {
+                        return rand(0, 1) ? ["x" => 1, "y" => 2] : null;
+                    }
+
+                    /** @return array{x: int, y: int, ...<string, int>}|null */
+                    function honest(): ?array {
+                        return item();
+                    }
+
+                    /**
+                     * @return null
+                     * @psalm-ignore-nullable-return
+                     */
+                    function onlyNull() {
+                        return null;
+                    }
+
+                    function getKey(): string {
+                        return (string) rand();
+                    }
+
+                    $item = ["i" => item()];
+                    $item["i"][getKey()] = 5;
+
+                    $honest = ["i" => honest()];
+                    $honest["i"][getKey()] = 5;
+
+                    $only_null = ["i" => onlyNull()];
+                    $only_null["i"][getKey()] = 5;
+
+                    $missing = rand(0, 1) ? ["i" => item()] : [];
+                    $missing["i"][getKey()] = 5;',
+                'assertions' => [
+                    '$item===' => 'array{i: array{x: int, y: int, ...<string, int>}}',
+                    '$honest===' => 'array{i: array{x?: int, y?: int, ...<string, int>}}',
+                    '$only_null===' => 'array{i: non-empty-array<string, 5>}',
+                    '$missing===' => 'array{i: array{x?: int, y?: int, ...<string, int>}}',
+                ],
+            ],
+            'itemOfAWeakMapIsNotNull' => [
+                'code' => '<?php
+                    /** @param WeakMap<object, string> $map */
+                    function getName(WeakMap $map, object $key): string {
+                        $name = $map[$key];
+                        /** @psalm-check-type-exact $name = string */;
+
+                        return $name;
+                    }
+
+                    /** @param WeakMap<object, string> $map */
+                    function getNameOrNull(WeakMap $map, object $key): ?string {
+                        $name = $map[$key] ?? null;
+                        /** @psalm-check-type-exact $name = string|null */;
+
+                        return $name;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'variableKeyWrittenUnderANullableArrayKeepsTheOffsetsItHas' => [
                 'code' => '<?php
                     /** @param array{x: array{z: string}}|null $a */
@@ -9771,6 +9886,92 @@ final class ArrayAssignmentTest extends TestCase
                 'assertions' => [
                     '$rows===' => 'non-empty-array<string, array{age: int, email: string, name: string}>',
                 ],
+            ],
+            'nestedWritesUnderAComputedKeyOfAShapeKeepItsOtherKeys' => [
+                'code' => <<<'PHP'
+                    <?php
+                    /**
+                     * @var string $key
+                     * @var bool $flag
+                     */
+                    $rows = ["total" => ["n" => 0]];
+                    $rows[$key]["a"] = 1;
+                    $rows[$key]["b"] = 2;
+                    $x = isset($rows["x"]);
+
+                    $branches = ["total" => ["n" => 0]];
+                    if ($flag) {
+                        $branches[$key]["a"] = 1;
+                    } else {
+                        $branches[$key]["a"] = 3;
+                    }
+                    $branches[$key]["b"] = 2;
+
+                    /** @var array{total: array{n: int}} $known */
+                    $known = ["total" => ["n" => 0]];
+                    if (isset($known[$key])) {
+                        $known[$key]["a"] = 1;
+                        $known[$key]["b"] = 2;
+                    }
+
+                    $conditional = ["total" => ["n" => 0]];
+                    if ($flag) {
+                        $conditional[$key]["a"] = 1;
+                    }
+                    if (isset($conditional[$key])) {
+                        $conditional[$key]["b"] = 2;
+                        $y = isset($conditional["x"]);
+                    }
+                PHP,
+                'assertions' => [
+                    '$rows===' => 'array{total: array{a?: 1, b?: 2, n: 0}, ...<string, array{a: 1, b: 2, n: 0}>}',
+                    '$branches===' => 'array{total: array{a?: 1|3, b?: 2, n: 0}, ...<string, array{a: 1|3, b: 2, n: 0}>}',
+                    '$known===' => 'array{total: array{a?: 1, b?: 2, n: int}}',
+                    '$conditional===' => 'array{total: array{a?: 1, b?: 2, n: 0}, ...<string, array{a: 1, n: 0}|array{a?: 1, b: 2, n: 0}>}',
+                ],
+            ],
+            'writeUnderACheckedComputedKeyOfAListInATryAndInItsCatchKeepsTheList' => [
+                'code' => '<?php
+                    /**
+                     * @param non-empty-list<array{n: int}> $rows
+                     * @return non-empty-list<array{n: int}>
+                     */
+                    function f(array $rows, int $i, int $n, bool $flag): array {
+                        try {
+                            if ($flag) {
+                                throw new RuntimeException();
+                            }
+                            if (!isset($rows[$i])) {
+                                return $rows;
+                            }
+                            $rows[$i]["n"] = $n;
+                        } catch (RuntimeException $_) {
+                            if (isset($rows[$i])) {
+                                $rows[$i]["n"] = $n;
+                            }
+                        }
+
+                        return $rows;
+                    }',
+            ],
+            'writeUnderACheckedComputedKeyOfAListInALoopKeepsTheList' => [
+                'code' => '<?php
+                    /**
+                     * @param non-empty-list<string> $params
+                     * @param array<string, int> $names
+                     * @param array<string, string> $bounds
+                     * @return non-empty-list<string>
+                     */
+                    function bind(array $params, array $names, array $bounds): array {
+                        foreach (array_keys($names) as $i => $name) {
+                            $bound = $bounds[$name] ?? null;
+                            if ($bound !== null && isset($params[$i])) {
+                                $params[$i] = $bound;
+                            }
+                        }
+                        /** @psalm-check-type-exact $params = non-empty-list<string> */;
+                        return $params;
+                    }',
             ],
             'writeAfterATryToTheItemWrittenInItKeepsTheWrittenKeyDefined' => [
                 'code' => <<<'PHP'

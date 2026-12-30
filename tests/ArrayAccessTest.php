@@ -187,6 +187,25 @@ final class ArrayAccessTest extends TestCase
         $this->analyzeFile('somefile.php', new Context());
     }
 
+    public function testEnsureArrayOffsetsExistAfterIssetOfANestedOffsetOfAMixedItem(): void
+    {
+        Config::getInstance()->ensure_array_string_offsets_exist = true;
+        Config::getInstance()->setCustomErrorLevel('MixedArrayAccess', Config::REPORT_SUPPRESS);
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /** @param array<array-key, mixed> $composer */
+                function f(array $composer): void {
+                    if (isset($composer["config"]["platform"]["php"])) {
+                        echo gettype($composer["config"]["platform"]["php"]);
+                    }
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
     public function testEnsureArrayOffsetsExistAfterAssigningTheIssetKey(): void
     {
         $this->expectException(CodeException::class);
@@ -348,6 +367,55 @@ final class ArrayAccessTest extends TestCase
                 /** @param array<string, string> $arr */
                 function takesArrayIteratorOfString(array $arr): void {
                     echo $arr["hello"];
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testLiteralKeyOnTemplateBoundedByShapeIsShaped(): void
+    {
+        $this->project_analyzer->getCodebase()->literal_array_key_check = true;
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /**
+                 * @template T of array{a?: bool, ...}
+                 * @param T $arr
+                 */
+                function f(array $arr): bool {
+                    return array_key_exists("a", $arr) && $arr["a"];
+                }
+
+                /** @template T of array{a: int, ...} */
+                final class C {
+                    /** @param T $arr */
+                    public function g(array $arr): int {
+                        return $arr["a"];
+                    }
+                }',
+        );
+
+        $this->analyzeFile('somefile.php', new Context());
+    }
+
+    public function testLiteralKeyOnTemplateBoundedByUnshapedArrayIsUnshaped(): void
+    {
+        $this->expectException(CodeException::class);
+        $this->expectExceptionMessage('LiteralKeyUnshapedArray - somefile.php:7');
+
+        $this->project_analyzer->getCodebase()->literal_array_key_check = true;
+
+        $this->addFile(
+            'somefile.php',
+            '<?php
+                /**
+                 * @template T of array<string, int>
+                 * @param T $arr
+                 */
+                function f(array $arr): int {
+                    return $arr["a"];
                 }',
         );
 
