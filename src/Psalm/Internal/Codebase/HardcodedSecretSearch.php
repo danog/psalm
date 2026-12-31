@@ -381,8 +381,13 @@ final class HardcodedSecretSearch
      */
     private function reset(): void
     {
-        $this->states = $this->known_states = $this->known_contexts = $this->found = $this->outer_keys = [];
-        $this->defaults = $this->dispatched_defaults = [];
+        $this->states = [];
+        $this->known_states = [];
+        $this->known_contexts = [];
+        $this->found = [];
+        $this->outer_keys = [];
+        $this->defaults = [];
+        $this->dispatched_defaults = [];
         $this->contexts = [[[], [], []]];
     }
 
@@ -1584,7 +1589,7 @@ final class HardcodedSecretSearch
         }
 
         if ($expr instanceof Expr\FuncCall) {
-            if ($this->code->getBuiltinFunction($expr) !== null) {
+            if ($this->code->getBuiltinFunction($expr, $value->file_path) !== null) {
                 $this->reachSourcesAt($state, $value, $keys);
                 $this->readCall($state, $value, $keys);
 
@@ -1592,7 +1597,7 @@ final class HardcodedSecretSearch
             }
 
             // a call returning only literals has no path to what takes it
-            $function_id = $this->code->getDeclaredFunction($expr);
+            $function_id = $this->code->getDeclaredFunction($expr, $value->file_path);
             if ($function_id !== null) {
                 $this->enterCall($state, $function_id, $this->getSpecializationKey($state, $value), $keys);
             }
@@ -1900,7 +1905,7 @@ final class HardcodedSecretSearch
     {
         /** @var Expr\FuncCall $call */
         $call = $value->expr;
-        $function_id = (string) $this->code->getBuiltinFunction($call);
+        $function_id = (string) $this->code->getBuiltinFunction($call, $value->file_path);
         $is_whole = self::isWhole($keys);
         $is_part = $keys === [self::PART];
         $args = $call->getArgs();
