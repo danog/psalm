@@ -331,6 +331,32 @@ final class AssignmentAnalyzer
     }
 
     /**
+     * @psalm-mutation-free
+     */
+    private static function isPropertyOrItemOfOne(Expr $expr): bool
+    {
+        while ($expr instanceof ArrayDimFetch) {
+            $expr = $expr->var;
+        }
+
+        return $expr instanceof PropertyFetch || $expr instanceof PhpParser\Node\Expr\StaticPropertyFetch;
+    }
+
+    /**
+     * An array or an object that can't be tracked holds a reference to the variable: what is assigned later to it, or
+     * to a variable bound to it, is read there
+     */
+    public static function markReadThroughReference(
+        StatementsAnalyzer $statements_analyzer,
+        Context $context,
+        string $var_id,
+    ): void {
+        foreach ([$var_id, ...$context->getVarsPossiblyBoundWith($var_id)] as $bound_var_id) {
+            $statements_analyzer->markCapturedByReference($bound_var_id, true);
+        }
+    }
+
+    /**
      * What is written through a reference to a property, or to an item of one, has to be of the type of the property
      */
     private static function constrainReferenceToProperty(
@@ -1298,7 +1324,9 @@ final class AssignmentAnalyzer
         }
 
         if ($var_id && isset($context->vars_in_scope[$var_id])) {
-            if ($context->vars_in_scope[$var_id]->isVoid()) {
+            $is_void = $context->vars_in_scope[$var_id]->isVoid();
+
+            if ($is_void) {
                 IssueBuffer::maybeAdd(
                     new AssignmentToVoid(
                         'Cannot assign ' . $var_id . ' to type void',
@@ -1307,9 +1335,9 @@ final class AssignmentAnalyzer
                     $statements_analyzer->getSuppressedIssues(),
                 );
 
-                $context->vars_in_scope[$var_id] = Type::getNull();
-
-                return $context->vars_in_scope[$var_id];
+                $context->vars_in_scope[$var_id] = Type::getNull()->setParentNodes(
+                    $context->vars_in_scope[$var_id]->parent_nodes,
+                );
             }
 
             // in a pass a loop analyses again, the value stays never
@@ -1339,7 +1367,7 @@ final class AssignmentAnalyzer
                 $context->has_returned = false;
             }
 
-            // what is read of the variable is a use of what it is assigned, never or not
+            // what is read of the variable is a use of what it is assigned, never, void or not
             self::analyzeAssignValueDataFlow(
                 $statements_analyzer,
                 $codebase,
@@ -1352,7 +1380,7 @@ final class AssignmentAnalyzer
                 $removed_taints,
             );
 
-            if ($stays_never) {
+            if ($is_void || $stays_never) {
                 return $context->vars_in_scope[$var_id];
             }
         }
@@ -1652,7 +1680,7 @@ final class AssignmentAnalyzer
         } else {
             IssueBuffer::maybeAdd(
                 new UnnecessaryVarAnnotation(
-                    'The @var ' . $var_comment_type . ' annotation for ' . $var_id . ' is unnecessary',
+                    'The @var ' . (string) $var_comment_type . ' annotation for ' . $var_id . ' is unnecessary',
                     $type_location,
                 ),
                 $statements_analyzer->getSuppressedIssues(),
@@ -1752,7 +1780,10 @@ final class AssignmentAnalyzer
             $context->removeDescendents($var_id, $existing_var_type, $var_comment_type);
         }
 
-        $context->vars_in_scope[$var_id] = $var_comment_type->setParentNodes($existing_var_type->parent_nodes ?? []);
+        $context->vars_in_scope[$var_id] = $var_comment_type->setProperties([
+            'parent_nodes' => $existing_var_type->parent_nodes ?? [],
+            'from_global_state' => $existing_var_type->from_global_state ?? false,
+        ]);
 
         if ($var_id === '$this') {
             self::scopeToDocblockThis($statements_analyzer, $var_comment_type, $context);
@@ -2461,6 +2492,14 @@ final class AssignmentAnalyzer
             return true;
         }
 
+        // `$array[] = &$variable`, or a property that may be read anywhere
+        if ($rhs_var_id !== null
+            && $stmt->expr instanceof PhpParser\Node\Expr\Variable
+            && ($lhs_var_id === null || self::isPropertyOrItemOfOne($stmt->var))
+        ) {
+            self::markReadThroughReference($statements_analyzer, $context, $rhs_var_id);
+        }
+
         if ($lhs_var_id === null || $rhs_var_id === null) {
             if ($stmt->expr instanceof ArrayDimFetch) {
                 ArrayAssignmentAnalyzer::taintReferencedArrayKeys($statements_analyzer, $stmt->expr, $context);
@@ -2596,6 +2635,9 @@ final class AssignmentAnalyzer
         $context->references_in_scope[$lhs_var_id] = $rhs_var_id;
         $context->referenced_counts[$rhs_var_id] = ($context->referenced_counts[$rhs_var_id] ?? 0) + 1;
         $context->forgetReferencesReleasedFromBoundOnes($lhs_var_id);
+        if ($statements_analyzer->isReadThroughReference($rhs_var_id)) {
+            $statements_analyzer->markCapturedByReference($lhs_var_id, true);
+        }
         self::constrainReferenceToProperty(
             $statements_analyzer,
             $stmt,
@@ -3345,8 +3387,8 @@ final class AssignmentAnalyzer
                         && $prevent_null
                         && !$by_ref_type->isMixed()
                         && !$by_ref_type->isNullable()
-                        && !strpos($var_id, '->')
-                        && !strpos($var_id, '::')
+                        && !str_contains($var_id, '->')
+                        && !str_contains($var_id, '::')
                     ) {
                         IssueBuffer::maybeAdd(
                             $null_is_a_type_error
@@ -3902,7 +3944,7 @@ final class AssignmentAnalyzer
         $suppress_mixed_assignment = ($item_type === null || !$reports_mixed)
             && !isset($statements_analyzer->getSuppressedIssues()['MixedAssignment']);
 
-        $item_type ??= Type::getMixed();
+        $item_type = GlobalStateAnalyzer::propagateToItem($item_type ?? Type::getMixed(), $array_type);
 
         if ($adds_null) {
             $item_type = $item_type->getBuilder()->addType(new TNull)->freeze();
@@ -4552,7 +4594,8 @@ final class AssignmentAnalyzer
                 if (($graph = $statements_analyzer->data_flow_graph)
                     && $assign_value_type->parent_nodes
                 ) {
-                    // a closure capturing the variable by reference reads what is assigned to it later
+                    // a closure capturing the variable by reference, or an array holding one to it, reads what is
+                    // assigned to it later
                     if ($statements_analyzer->isReadThroughReference($var_id)) {
                         $graph->addPath(
                             DataFlowNode::getForAssignment(

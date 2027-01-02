@@ -629,6 +629,45 @@ final class InterfaceTest extends TestCase
                 'ignored_issues' => [],
                 'php_version' => '8.4',
             ],
+            'interfacePropertyImplementedByATraitAParentClassOrAChildOfTheAbstractClass' => [
+                'code' => '<?php
+                    interface Named {
+                        public string $label { get; }
+                    }
+
+                    trait HasLabel {
+                        public string $label = "t";
+                    }
+
+                    final class A1 implements Named {
+                        use HasLabel;
+                    }
+
+                    class P {
+                        public string $label = "p";
+                    }
+
+                    final class A2 extends P implements Named {}
+
+                    abstract class M implements Named {}
+
+                    final class A3 extends M {
+                        public string $label = "m";
+                    }
+
+                    abstract class B {
+                        abstract public int $n { get; }
+                    }
+
+                    abstract class B2 extends B {}
+
+                    final class A4 extends B2 {
+                        public int $n { get => 2; }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.4',
+            ],
             'propertyOfAShapeWinsOverTheMixinOfTheInterfaceWhenRemembered' => [
                 'code' => '<?php
                     final class Data {
@@ -1754,6 +1793,66 @@ final class InterfaceTest extends TestCase
                     function test(I $rw): void {
                         $rw->name = "test";
                         echo $rw->name;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.4',
+            ],
+            'interfacePropertyTypesWithSelfStaticTemplatesAndConstants' => [
+                'code' => '<?php
+                    /**
+                     * @template T of object
+                     */
+                    interface Node
+                    {
+                        public const array KINDS = ["leaf" => 1, "branch" => 2];
+
+                        public ?self $parent { get; }
+
+                        /** @var list<static> */
+                        public array $children { get; }
+
+                        /** @var ArrayObject<int, T> */
+                        public ArrayObject $items { get; }
+
+                        /** @var key-of<self::KINDS> */
+                        public string $kind { get; set; }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.4',
+            ],
+            'interfacePropertyRedeclaredWithoutTheDocblockTypeOfTheParentInterface' => [
+                'code' => '<?php
+                    interface HasItems
+                    {
+                        /** @var ArrayObject<int, string> */
+                        public ArrayObject $items { get; }
+                    }
+
+                    interface HasWritableItems extends HasItems
+                    {
+                        public ArrayObject $items { get; set; }
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.4',
+            ],
+            'missingClassesInTheTypesOfInterfacePropertiesAreSuppressed' => [
+                'code' => '<?php
+                    interface HasItems
+                    {
+                        /**
+                         * @var list<Missing>
+                         * @psalm-suppress UndefinedDocblockClass
+                         */
+                        public array $items { get; }
+                    }
+
+                    /** @psalm-suppress UndefinedClass */
+                    interface HasItem
+                    {
+                        public Missing $item { get; }
                     }',
                 'assertions' => [],
                 'ignored_issues' => [],
@@ -3496,6 +3595,38 @@ final class InterfaceTest extends TestCase
                 'error_levels' => [],
                 'php_version' => '8.4',
             ],
+            'missingClassInTheDocblockTypeOfAnInterfaceProperty' => [
+                'code' => '<?php
+                    interface HasItems
+                    {
+                        /** @var list<Missing> */
+                        public array $items { get; }
+                    }',
+                'error_message' => 'UndefinedDocblockClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:34',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'missingClassInTheNativeTypeOfAnInterfaceProperty' => [
+                'code' => '<?php
+                    interface HasItem
+                    {
+                        public Missing $item { get; }
+                    }',
+                'error_message' => 'UndefinedClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:4:32',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'missingClassInTheNativeTypeOfAnInterfacePropertyWithADocblockType' => [
+                'code' => '<?php
+                    interface HasItem
+                    {
+                        /** @var ArrayObject<int, string>&Missing */
+                        public Missing $item { get; }
+                    }',
+                'error_message' => 'UndefinedClass - src' . DIRECTORY_SEPARATOR . 'somefile.php:5:32',
+                'error_levels' => ['UndefinedDocblockClass'],
+                'php_version' => '8.4',
+            ],
             'interfacePropertyImplementedWithoutItsSetHook' => [
                 'code' => '<?php
                     interface I {
@@ -3821,7 +3952,7 @@ final class InterfaceTest extends TestCase
                         }
                     }',
                 'error_message' => 'UndefinedThisPropertyFetch - src' . DIRECTORY_SEPARATOR . 'somefile.php:8:36 - Instance property A::$x is not defined',
-                'error_levels' => [],
+                'error_levels' => ['UnimplementedInterfaceMethod'],
                 'php_version' => '8.4',
             ],
             'interfacePropertyNotDeclaredByAConcreteChildOfAnAbstractClass' => [
@@ -3838,7 +3969,7 @@ final class InterfaceTest extends TestCase
                         }
                     }',
                 'error_message' => 'UndefinedThisPropertyFetch - src' . DIRECTORY_SEPARATOR . 'somefile.php:10:36 - Instance property A::$x is not defined',
-                'error_levels' => [],
+                'error_levels' => ['UnimplementedInterfaceMethod'],
                 'php_version' => '8.4',
             ],
             'interfacePropertyOfAnAbstractParentConflictsWithTheOneOfATrait' => [
@@ -3904,6 +4035,32 @@ final class InterfaceTest extends TestCase
 
                     class B implements A { }',
                 'error_message' => 'UnimplementedInterfaceMethod',
+            ],
+            'unimplementedInterfaceProperty' => [
+                'code' => '<?php
+                    interface HasName {
+                        public string $name { get; set; }
+                    }
+
+                    final class User implements HasName {}',
+                'error_message' => 'UnimplementedInterfaceMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:6:33 - Methods HasName::$name::get, HasName::$name::set are not defined on class User',
+                'error_levels' => [],
+                'php_version' => '8.4',
+            ],
+            'unimplementedInterfacePropertyOfTheAbstractParent' => [
+                'code' => '<?php
+                    interface HasName {
+                        public string $name { get; }
+                    }
+
+                    abstract class Model implements HasName {}
+
+                    abstract class Record extends Model {}
+
+                    final class Post extends Record {}',
+                'error_message' => 'UnimplementedInterfaceMethod - src' . DIRECTORY_SEPARATOR . 'somefile.php:10:33 - Method HasName::$name::get is not defined on class Post',
+                'error_levels' => [],
+                'php_version' => '8.4',
             ],
             'unimplementedGrandparentMethodOfSystemInterface' => [
                 'code' => '<?php

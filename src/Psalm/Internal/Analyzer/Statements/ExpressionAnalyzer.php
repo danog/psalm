@@ -54,6 +54,7 @@ use Psalm\Internal\Analyzer\Statements\Expression\YieldAnalyzer;
 use Psalm\Internal\Analyzer\Statements\Expression\YieldFromAnalyzer;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
 use Psalm\Internal\Codebase\PhpDeprecations;
+use Psalm\Internal\DataFlow\DataFlowNode;
 use Psalm\Internal\FileManipulation\FileManipulationBuffer;
 use Psalm\Internal\MethodIdentifier;
 use Psalm\Internal\Perf;
@@ -86,6 +87,7 @@ use Psalm\Type\Atomic\TKeyedArray;
 use Psalm\Type\Atomic\TLiteralString;
 use Psalm\Type\Atomic\TMixed;
 use Psalm\Type\Atomic\TNull;
+use Psalm\Type\TaintKind;
 use Psalm\Type\Union;
 
 use function array_all;
@@ -184,15 +186,24 @@ final class ExpressionAnalyzer
             GlobalStateAnalyzer::resetCall($stmt);
         }
 
-        $handled = self::handleExpression(
-            $statements_analyzer,
-            $stmt,
-            $context,
-            $array_assignment,
-            $from_stmt,
-            $template_result,
-            $assigned_to_reference,
-        );
+        // `$this instanceof Invoice ? $this->addLine(...) : ...` in a trait used by `Order` and by `Invoice`
+        $discards_issues = $statements_analyzer->startDiscardingIssuesOfAnotherUserOfTheTrait($context);
+
+        try {
+            $handled = self::handleExpression(
+                $statements_analyzer,
+                $stmt,
+                $context,
+                $array_assignment,
+                $from_stmt,
+                $template_result,
+                $assigned_to_reference,
+            );
+        } finally {
+            if ($discards_issues) {
+                $statements_analyzer->stopDiscardingIssuesOfAnotherUserOfTheTrait();
+            }
+        }
 
         if ($leaves_isset_mode) {
             $context->inside_isset = true;
@@ -255,6 +266,48 @@ final class ExpressionAnalyzer
         }
 
         return true;
+    }
+
+    /**
+     * A fetch takes the taints of what it reads from, also those a check of the item or the property rules out
+     */
+    private static function removeTaintsOfCheckedFetch(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr $stmt,
+    ): void {
+        $type = $statements_analyzer->node_data->getType($stmt);
+
+        if (!$statements_analyzer->taint_flow_graph
+            || !($graph = $statements_analyzer->getDataFlowGraphWithSuppressed())
+            || $type === null
+            || $type->parent_nodes === []
+            // nothing checks what only a docblock says
+            || $type->from_docblock
+        ) {
+            return;
+        }
+
+        $removed_taints = $type->getTaintsToRemove($statements_analyzer->getCodebase()->getInputTaints());
+
+        // those any string rules out need no node for each fetch of one
+        if (($removed_taints & ~TaintKind::ARRAY_ONLY) === 0) {
+            return;
+        }
+
+        $parent_nodes = [];
+
+        foreach ($type->parent_nodes as $parent_node) {
+            $checked_node = DataFlowNode::getForNarrowingAway($parent_node, $removed_taints);
+
+            if ($checked_node->id !== $parent_node->id) {
+                $graph->addNode($checked_node);
+                $graph->addPath($parent_node, $checked_node, '=', 0, $removed_taints);
+            }
+
+            $parent_nodes[$checked_node->id] = $checked_node;
+        }
+
+        $statements_analyzer->node_data->setType($stmt, $type->setParentNodes($parent_nodes));
     }
 
     /**
@@ -571,20 +624,26 @@ final class ExpressionAnalyzer
         }
 
         if ($stmt instanceof PhpParser\Node\Expr\PropertyFetch) {
-            return InstancePropertyFetchAnalyzer::analyze(
+            $analyzed = InstancePropertyFetchAnalyzer::analyze(
                 $statements_analyzer,
                 $stmt,
                 $context,
                 $array_assignment,
             );
+            self::removeTaintsOfCheckedFetch($statements_analyzer, $stmt);
+
+            return $analyzed;
         }
 
         if ($stmt instanceof PhpParser\Node\Expr\StaticPropertyFetch) {
-            return StaticPropertyFetchAnalyzer::analyze(
+            $analyzed = StaticPropertyFetchAnalyzer::analyze(
                 $statements_analyzer,
                 $stmt,
                 $context,
             );
+            self::removeTaintsOfCheckedFetch($statements_analyzer, $stmt);
+
+            return $analyzed;
         }
 
         if ($stmt instanceof PhpParser\Node\Expr\BitwiseNot) {
@@ -650,11 +709,14 @@ final class ExpressionAnalyzer
         }
 
         if ($stmt instanceof PhpParser\Node\Expr\ArrayDimFetch) {
-            return ArrayFetchAnalyzer::analyze(
+            $analyzed = ArrayFetchAnalyzer::analyze(
                 $statements_analyzer,
                 $stmt,
                 $context,
             );
+            self::removeTaintsOfCheckedFetch($statements_analyzer, $stmt);
+
+            return $analyzed;
         }
 
         if ($stmt instanceof PhpParser\Node\Expr\Cast) {
