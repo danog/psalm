@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Psalm\Internal\Analyzer\Statements\Expression\Call;
 
+use DateInterval;
+use DateTimeImmutable;
+use Exception;
 use PhpParser;
 use Psalm\CodeLocation;
 use Psalm\Codebase;
@@ -26,6 +29,7 @@ use Psalm\Internal\Analyzer\Statements\ExpressionAnalyzer;
 use Psalm\Internal\Analyzer\Statements\GlobalAnalyzer;
 use Psalm\Internal\Analyzer\Statements\UnusedAssignmentRemover;
 use Psalm\Internal\Analyzer\StatementsAnalyzer;
+use Psalm\Internal\Analyzer\UnanalyzedCodeReferences;
 use Psalm\Internal\Codebase\CliOutput;
 use Psalm\Internal\Codebase\CodeUseGraph;
 use Psalm\Internal\Codebase\ConditionalTaintSinks;
@@ -51,9 +55,11 @@ use Psalm\Issue\ImpureMethodCall;
 use Psalm\Issue\InterfaceInstantiation;
 use Psalm\Issue\InternalClass;
 use Psalm\Issue\InternalMethod;
+use Psalm\Issue\InvalidArgument;
 use Psalm\Issue\InvalidStringClass;
 use Psalm\Issue\MixedMethodCall;
 use Psalm\Issue\ParseError;
+use Psalm\Issue\PossiblyInvalidArgument;
 use Psalm\Issue\TooManyArguments;
 use Psalm\Issue\UndefinedClass;
 use Psalm\Issue\UnsafeGenericInstantiation;
@@ -76,6 +82,7 @@ use Psalm\Type\Atomic\TEmptyScalar;
 use Psalm\Type\Atomic\TFalse;
 use Psalm\Type\Atomic\TGenericObject;
 use Psalm\Type\Atomic\TLiteralClassString;
+use Psalm\Type\Atomic\TLiteralString;
 use Psalm\Type\Atomic\TMixed;
 use Psalm\Type\Atomic\TNamedObject;
 use Psalm\Type\Atomic\TNever;
@@ -508,6 +515,9 @@ final class NewAnalyzer extends CallAnalyzer
                         ),
                         $statements_analyzer->getSuppressedIssues(),
                     );
+
+                    UnanalyzedCodeReferences::addArguments($statements_analyzer, $stmt->getArgs(), $context);
+
                     return true;
                 }
             }
@@ -569,6 +579,9 @@ final class NewAnalyzer extends CallAnalyzer
                     );
                 }
             }
+        } elseif ($stmt->class instanceof PhpParser\Node\Name) {
+            // `parent` without a parent, or `self` outside a class
+            UnanalyzedCodeReferences::addArguments($statements_analyzer, $stmt->getArgs(), $context);
         }
 
         if (!$config->remember_property_assignments_after_call && !$context->collect_initializations) {
@@ -818,13 +831,20 @@ final class NewAnalyzer extends CallAnalyzer
         $declaring_method_id = $codebase->methods->getDeclaringMethodId($method_id) ?? $method_id;
         $method_storage = $codebase->methods->getStorage($declaring_method_id);
 
-        GlobalAnalyzer::readGlobalsWrittenBy($statements_analyzer, $context, $method_storage, $stmt->getArgs());
+        GlobalAnalyzer::readGlobalsWrittenBy(
+            $statements_analyzer,
+            $context,
+            $method_storage,
+            $stmt->getArgs(),
+            $method_id->fq_class_name,
+        );
 
         CallAnalyzer::forgetArgumentPropertiesWrittenByCallee(
             $statements_analyzer,
             $context,
             $method_storage,
             $stmt->getArgs(),
+            called_class: $method_id->fq_class_name,
         );
 
         if (!$method_storage->assertions || !$stmt->class instanceof PhpParser\Node\Name) {
@@ -890,6 +910,32 @@ final class NewAnalyzer extends CallAnalyzer
         );
     }
 
+    private static function checkInternalConstructor(
+        StatementsAnalyzer $statements_analyzer,
+        PhpParser\Node\Expr\New_ $stmt,
+        Context $context,
+        MethodIdentifier $method_id,
+        MethodIdentifier $declaring_method_id,
+        MethodStorage $method_storage,
+    ): void {
+        $caller_identifier = $statements_analyzer->getFullyQualifiedFunctionMethodOrNamespaceName() ?? '';
+
+        if (strtolower($declaring_method_id->fq_class_name) !== strtolower($context->self ?? '')
+            && !NamespaceAnalyzer::isWithinAny($caller_identifier, $method_storage->internal)
+        ) {
+            IssueBuffer::maybeAdd(
+                new InternalMethod(
+                    'Constructor ' . $statements_analyzer->codebase->methods->getCasedMethodId($declaring_method_id)
+                        . ' is internal to ' . InternalClass::listToPhrase($method_storage->internal)
+                        . ' but called from ' . ($caller_identifier ?: 'root namespace'),
+                    new CodeLocation($statements_analyzer, $stmt),
+                    (string) $method_id,
+                ),
+                $statements_analyzer->getSuppressedIssues(),
+            );
+        }
+    }
+
     private static function analyzeNamedConstructor(
         StatementsAnalyzer $statements_analyzer,
         Codebase $codebase,
@@ -917,6 +963,8 @@ final class NewAnalyzer extends CallAnalyzer
                 ),
                 $statements_analyzer->getSuppressedIssues(),
             )) {
+                UnanalyzedCodeReferences::addArguments($statements_analyzer, $stmt->getArgs(), $context);
+
                 return;
             }
         }
@@ -928,6 +976,10 @@ final class NewAnalyzer extends CallAnalyzer
         // whether the constructor, if any, can't keep a reference to the new object (see analyzeConstructorPurity())
         $keeps_no_reference = true;
         $method_storage = null;
+
+        if (!$can_extend && $codebase->methods->getDeclaringMethodId($method_id) === null) {
+            self::addCalleeCapabilities($stmt, Capabilities::NONE);
+        }
 
         if ($codebase->methodExists(
             $method_id,
@@ -1005,21 +1057,23 @@ final class NewAnalyzer extends CallAnalyzer
             if ($declaring_method_id) {
                 $method_storage = $codebase->methods->getStorage($declaring_method_id);
 
-                $caller_identifier = $statements_analyzer->getFullyQualifiedFunctionMethodOrNamespaceName() ?? '';
-                if (strtolower($declaring_method_id->fq_class_name) !== strtolower($context->self ?? '')
-                    && !NamespaceAnalyzer::isWithinAny($caller_identifier, $method_storage->internal)
-                ) {
-                    IssueBuffer::maybeAdd(
-                        new InternalMethod(
-                            'Constructor ' . $codebase->methods->getCasedMethodId($declaring_method_id)
-                                . ' is internal to ' . InternalClass::listToPhrase($method_storage->internal)
-                                . ' but called from ' . ($caller_identifier ?: 'root namespace'),
-                            new CodeLocation($statements_analyzer, $stmt),
-                            (string) $method_id,
-                        ),
-                        $statements_analyzer->getSuppressedIssues(),
+                if (!$can_extend) {
+                    self::checkLiteralDateArgument(
+                        $statements_analyzer,
+                        $codebase,
+                        $stmt->getArgs(),
+                        $declaring_method_id,
                     );
                 }
+
+                self::checkInternalConstructor(
+                    $statements_analyzer,
+                    $stmt,
+                    $context,
+                    $method_id,
+                    $declaring_method_id,
+                    $method_storage,
+                );
 
                 $keeps_no_reference = self::analyzeConstructorPurity(
                     $statements_analyzer,
@@ -1042,7 +1096,7 @@ final class NewAnalyzer extends CallAnalyzer
                 );
             }
 
-            if ($storage->template_types) {
+            if ($storage->template_types !== null && $storage->template_types !== []) {
                 self::setGenericType(
                     $statements_analyzer,
                     $stmt,
@@ -1097,6 +1151,75 @@ final class NewAnalyzer extends CallAnalyzer
         }
 
         self::taintNewObject($statements_analyzer, $stmt, $method_id, $fq_class_name, $storage, $context);
+    }
+
+    /**
+     * The date and time constructors parse a literal string while the code is analysed: report one they throw for
+     *
+     * @param list<PhpParser\Node\Arg> $args
+     */
+    public static function checkLiteralDateArgument(
+        StatementsAnalyzer $statements_analyzer,
+        Codebase $codebase,
+        array $args,
+        MethodIdentifier $declaring_method_id,
+    ): void {
+        $param_name = match (strtolower($declaring_method_id->fq_class_name)) {
+            'datetime', 'datetimeimmutable' => 'datetime',
+            'dateinterval' => 'duration',
+            default => null,
+        };
+
+        if ($param_name === null) {
+            return;
+        }
+
+        $arg_value = ArgumentsAnalyzer::getArgByPositionOrName($args, 0, $param_name)?->value;
+        $arg_type = $arg_value !== null ? $statements_analyzer->node_data->getType($arg_value) : null;
+
+        if ($arg_value === null || $arg_type === null) {
+            return;
+        }
+
+        $failures = [];
+
+        foreach ($arg_type->getAtomicTypes() as $atomic_type) {
+            if (!$atomic_type instanceof TLiteralString) {
+                return;
+            }
+
+            try {
+                $parsed = $param_name === 'duration'
+                    ? new DateInterval($atomic_type->value)
+                    : new DateTimeImmutable($atomic_type->value);
+                unset($parsed);
+            } catch (Exception $e) {
+                $failures[] = "'" . $atomic_type->value . "': " . $e->getMessage();
+            }
+        }
+
+        if ($failures === []) {
+            return;
+        }
+
+        $message = 'Argument 1 of ' . $codebase->methods->getCasedMethodId($declaring_method_id)
+            . ' throws for ' . $failures[0];
+        $code_location = new CodeLocation($statements_analyzer, $arg_value);
+        $method_id = (string) $declaring_method_id;
+
+        // as the other issues of the argument, it follows the `@psalm-suppress` of the argument's docblock
+        $argument_suppressed_issues = ExpressionAnalyzer::$has_argument_docblocks
+            ? ExpressionAnalyzer::addDocblockSuppressions($statements_analyzer, $arg_value)
+            : [];
+
+        IssueBuffer::maybeAdd(
+            count($failures) === count($arg_type->getAtomicTypes())
+                ? new InvalidArgument($message, $code_location, $method_id)
+                : new PossiblyInvalidArgument($message, $code_location, $method_id),
+            $statements_analyzer->getSuppressedIssues(),
+        );
+
+        $statements_analyzer->removeSuppressedIssues($argument_suppressed_issues);
     }
 
     /**
@@ -1444,8 +1567,7 @@ final class NewAnalyzer extends CallAnalyzer
     }
 
     /**
-     * The capabilities recorded in the CALLEE_CAPABILITIES_ATTRIBUTE of a `new` or static call,
-     * null when none were.
+     * The capabilities recorded in the CALLEE_CAPABILITIES_ATTRIBUTE of a call, null when none were.
      *
      * @return CapabilitySet|null
      * @psalm-pure
@@ -1554,6 +1676,7 @@ final class NewAnalyzer extends CallAnalyzer
             $statements_analyzer,
             $context,
             $args,
+            $method_storage->params,
             $constructor_capabilities,
             ImpureMethodCall::class,
             $cased_method_id,
@@ -1624,7 +1747,7 @@ final class NewAnalyzer extends CallAnalyzer
     }
 
     public static function addCalleeCapabilities(
-        PhpParser\Node\Expr\New_|PhpParser\Node\Expr\StaticCall $stmt,
+        PhpParser\Node\Expr\CallLike $stmt,
         int $capabilities,
     ): void {
         $stmt->setAttribute(

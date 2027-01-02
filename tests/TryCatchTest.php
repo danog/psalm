@@ -1443,6 +1443,121 @@ final class TryCatchTest extends TestCase
                         return $x;
                     }',
             ],
+            'variableATryInACatchAssignsInEveryPathIsDefinedAfterTheOuterTry' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        if (random_int(0, 1)) {
+                            throw new Exception();
+                        }
+                        return 1;
+                    }
+
+                    function catchOfTheInnerTryAssigns(): void {
+                        try {
+                            $x = mayThrow();
+                        } catch (Exception $_) {
+                            try {
+                                $x = mayThrow();
+                            } catch (Exception $_) {
+                                $x = 0;
+                            }
+                        }
+                        echo $x;
+                    }
+
+                    function catchOfTheInnerTryLeaves(): void {
+                        try {
+                            $x = mayThrow();
+                        } catch (Exception $_) {
+                            try {
+                                $x = mayThrow();
+                            } catch (Exception $_) {
+                                return;
+                            }
+                        }
+                        echo $x;
+                    }
+
+                    function assignedBeforeTheTry(): void {
+                        $x = 5;
+                        try {
+                            $x = mayThrow();
+                        } catch (Exception $_) {
+                            try {
+                                $x = mayThrow();
+                            } catch (Exception $_) {
+                            }
+                        }
+                        echo $x;
+                    }
+
+                    function issetGuard(): void {
+                        try {
+                            try {
+                                $x = mayThrow();
+                            } catch (RuntimeException $_) {
+                                if (!isset($x)) {
+                                    $x = 3;
+                                }
+                            }
+                        } catch (Exception $_) {
+                            $x = 4;
+                        }
+                        echo $x;
+                    }
+
+                    function issetGuardWithAFinally(): void {
+                        try {
+                            try {
+                                $x = mayThrow();
+                            } catch (RuntimeException $_) {
+                                if (!isset($x)) {
+                                    $x = 3;
+                                }
+                            } finally {
+                                echo "f";
+                            }
+                        } catch (Exception $_) {
+                            $x = 4;
+                        }
+                        echo $x;
+                    }
+
+                    function issetGuardThatReturns(): void {
+                        try {
+                            try {
+                                $x = mayThrow();
+                            } catch (RuntimeException $_) {
+                                if (!isset($x)) {
+                                    return;
+                                }
+                            }
+                        } catch (Exception $_) {
+                            $x = 4;
+                        }
+                        echo $x;
+                    }
+
+                    function issetGuardInBothCatches(): void {
+                        try {
+                            try {
+                                $x = mayThrow();
+                            } catch (RuntimeException $_) {
+                                if (!isset($x)) {
+                                    $x = 3;
+                                }
+                            }
+                        } catch (Exception $_) {
+                            if (!isset($x)) {
+                                $x = 4;
+                            }
+                        }
+                        echo $x;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'variableAssignedInFinallyReplacesTheTypesOfTheTryAndTheCatch' => [
                 'code' => '<?php
                     function test(int $a, int $b): int {
@@ -1704,6 +1819,186 @@ final class TryCatchTest extends TestCase
                             }
                         } catch (ChildError $e) {
                             /** @psalm-check-type-exact $reason = "missing file"|null */
+                            echo $e->getMessage();
+                        }
+                    }',
+            ],
+            'catchOfAClassSeesWhatABranchThatThrowsAnInterfaceAChildMayImplementAssigned' => [
+                'code' => '<?php
+                    interface HttpError extends Throwable {}
+
+                    function import(bool $missing, HttpError $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (RuntimeException $e) {
+                            /** @psalm-check-type-exact $reason = "missing file"|null */
+                            echo $e->getMessage();
+                        }
+                    }',
+            ],
+            'catchOfAnInterfaceSeesWhatABranchThatThrowsAClassAChildMayImplementItAssigned' => [
+                'code' => '<?php
+                    interface HttpError extends Throwable {}
+
+                    function import(bool $missing, RuntimeException $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (HttpError $e) {
+                            /** @psalm-check-type-exact $reason = "missing file"|null */
+                            echo $e->getMessage();
+                        }
+                    }',
+            ],
+            'catchOfAnInterfaceSeesWhatABranchThatThrowsAnUnrelatedInterfaceAssigned' => [
+                'code' => '<?php
+                    interface HttpError extends Throwable {}
+                    interface StorageError extends Throwable {}
+
+                    function import(bool $missing, StorageError $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (HttpError $e) {
+                            /** @psalm-check-type-exact $reason = "missing file"|null */
+                            echo $e->getMessage();
+                        }
+                    }',
+            ],
+            'catchOfAnInterfaceSeesWhatABranchThatThrowsNewStaticAssigned' => [
+                'code' => '<?php
+                    interface HttpError extends Throwable {}
+
+                    /** @psalm-consistent-constructor */
+                    class ImportError extends RuntimeException
+                    {
+                        public function import(bool $missing): void
+                        {
+                            $reason = null;
+
+                            try {
+                                if ($missing) {
+                                    $reason = "missing file";
+                                    throw new static();
+                                }
+                            } catch (HttpError $e) {
+                                /** @psalm-check-type-exact $reason = "missing file"|null */
+                                echo $e->getMessage();
+                            }
+                        }
+                    }',
+            ],
+            'catchDoesNotSeeWhatABranchThatThrowsWhatItCannotTakeAssigned' => [
+                'code' => '<?php
+                    interface HttpError extends Throwable {}
+                    final class ImportError extends RuntimeException {}
+
+                    function unrelatedClasses(bool $missing, RuntimeException $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (LogicException $e) {
+                            /** @psalm-check-type-exact $reason = null */
+                            echo $e->getMessage();
+                        }
+                    }
+
+                    function finalClassThrown(bool $missing, ImportError $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (HttpError $e) {
+                            /** @psalm-check-type-exact $reason = null */
+                            echo $e->getMessage();
+                        }
+                    }
+
+                    function finalClassCaught(bool $missing, HttpError $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (ImportError $e) {
+                            /** @psalm-check-type-exact $reason = null */
+                            echo $e->getMessage();
+                        }
+                    }
+
+                    function newObject(bool $missing): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw new RuntimeException();
+                            }
+                        } catch (HttpError $e) {
+                            /** @psalm-check-type-exact $reason = null */
+                            echo $e->getMessage();
+                        }
+                    }
+
+                    function newObjectOfAnAnonymousClass(bool $missing): void
+                    {
+                        $reason = null;
+                        $error = new class extends RuntimeException {};
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (HttpError $e) {
+                            /** @psalm-check-type-exact $reason = null */
+                            echo $e->getMessage();
+                        }
+                    }
+
+                    /** @param Countable&RuntimeException $error */
+                    function intersectionAnEarlierCatchTakes(bool $missing, object $error): void
+                    {
+                        $reason = null;
+
+                        try {
+                            if ($missing) {
+                                $reason = "missing file";
+                                throw $error;
+                            }
+                        } catch (RuntimeException $e) {
+                            echo $e->getMessage();
+                        } catch (Exception $e) {
+                            /** @psalm-check-type-exact $reason = null */
                             echo $e->getMessage();
                         }
                     }',
@@ -4289,6 +4584,65 @@ final class TryCatchTest extends TestCase
                     echo $var;
                     echo $a;',
             ],
+            'catchThatAssignsAVariableOfTheTryIfItIsNotSetDefinesIt' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        return random_int(0, 5);
+                    }
+
+                    function assigned(): int {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (Exception) {
+                            if (!isset($x)) {
+                                $x = 3;
+                            }
+                        }
+
+                        return $x;
+                    }
+
+                    function assignedBeforeAFinally(): int {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (Exception) {
+                            if (!isset($x)) {
+                                $x = 3;
+                            }
+                        } finally {
+                            echo "done";
+                        }
+
+                        return $x;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
+            'catchThatThrowsIfAVariableOfTheTryIsNotSetDefinesIt' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        return random_int(0, 5);
+                    }
+
+                    function thrown(): int {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (Exception) {
+                            if (!isset($x)) {
+                                throw new LogicException();
+                            }
+                        }
+
+                        return $x;
+                    }',
+                'assertions' => [],
+                'ignored_issues' => [],
+                'php_version' => '8.0',
+            ],
             'issetAfterTryCatchWithIfInCatch' => [
                 'code' => '<?php
                     function test(): string {
@@ -5411,6 +5765,74 @@ final class TryCatchTest extends TestCase
                     }',
                 'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:14:32',
             ],
+            'variableATryInACatchAssignsIsPossiblyUndefinedAfterTheOuterTry' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        if (random_int(0, 1)) {
+                            throw new Exception();
+                        }
+                        return 1;
+                    }
+
+                    function nestedTry(): void {
+                        try {
+                            $x = mayThrow();
+                        } catch (Exception $_) {
+                            try {
+                                $x = mayThrow();
+                            } catch (Exception $_) {
+                            }
+                        }
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:18:30',
+            ],
+            'variableATryWithAFinallyInACatchAssignsIsPossiblyUndefinedAfterTheOuterTry' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        if (random_int(0, 1)) {
+                            throw new Exception();
+                        }
+                        return 1;
+                    }
+
+                    function nestedTry(): void {
+                        try {
+                            $x = mayThrow();
+                        } catch (Exception $_) {
+                            try {
+                                $x = mayThrow();
+                            } catch (Exception $_) {
+                            } finally {
+                                echo "f";
+                            }
+                        }
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:20:30',
+            ],
+            'variableATryInTheBodyOfAnotherOneAssignsIsPossiblyUndefinedAfterTheOuterTry' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        if (random_int(0, 1)) {
+                            throw new Exception();
+                        }
+                        return 1;
+                    }
+
+                    function nestedTry(): void {
+                        try {
+                            try {
+                                $x = mayThrow();
+                            } catch (RuntimeException $_) {
+                            }
+                        } catch (Exception $_) {
+                            $x = 4;
+                        }
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:18:30',
+            ],
             'variableUnsetInAConditionOfAFinallyBlockIsPossiblyUndefinedAfterTheTry' => [
                 'code' => '<?php
                     function g(): void {}
@@ -5442,6 +5864,73 @@ final class TryCatchTest extends TestCase
                         unset($x["a"]);
                     }',
                 'error_message' => 'PossiblyUndefinedVariable',
+            ],
+            'catchThatReadsAVariableOfTheTryOnlyIfItIsSetLeavesItPossiblyUndefined' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        return random_int(0, 5);
+                    }
+
+                    function onlyRead(): void {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (Exception) {
+                            if (isset($x)) {
+                                echo $x;
+                            }
+                        }
+
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:16:30',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'catchThatAssignsAVariableOfTheTryInOneBranchLeavesItPossiblyUndefined' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        return random_int(0, 5);
+                    }
+
+                    function sometimes(): void {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (Exception) {
+                            if (rand(0, 1)) {
+                                $x = 3;
+                            }
+                        }
+
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:16:30',
+                'error_levels' => [],
+                'php_version' => '8.0',
+            ],
+            'anotherCatchThatDoesNotSetAVariableOfTheTryLeavesItPossiblyUndefined' => [
+                'code' => '<?php
+                    function mayThrow(): int {
+                        return random_int(0, 5);
+                    }
+
+                    function twoCatches(): void {
+                        try {
+                            $x = mayThrow();
+                            mayThrow();
+                        } catch (RuntimeException) {
+                            if (!isset($x)) {
+                                $x = 3;
+                            }
+                        } catch (Exception) {
+                        }
+
+                        echo $x;
+                    }',
+                'error_message' => 'PossiblyUndefinedVariable - src' . DIRECTORY_SEPARATOR . 'somefile.php:17:30',
+                'error_levels' => [],
+                'php_version' => '8.0',
             ],
             'possiblyUndefinedVariableInArrayItemIsStillReported' => [
                 'code' => '<?php
